@@ -3,6 +3,7 @@ package com.mizan.store;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.print.PrintManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -24,6 +25,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.ValueCallback;
+import android.webkit.JsResult;
 import android.widget.Toast;
 
 import com.journeyapps.barcodescanner.BarcodeCallback;
@@ -233,6 +235,13 @@ public class MainActivity extends Activity {
     }
 
     private class CameraChrome extends WebChromeClient {
+        @Override public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+            new AlertDialog.Builder(MainActivity.this).setTitle("تأكيد العملية").setMessage(message)
+                .setPositiveButton("تأكيد", (dialog, which) -> result.confirm())
+                .setNegativeButton("إلغاء", (dialog, which) -> result.cancel())
+                .setOnCancelListener(dialog -> result.cancel()).show();
+            return true;
+        }
         @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
             if (fileCallback != null) fileCallback.onReceiveValue(null);
             fileCallback = callback;
