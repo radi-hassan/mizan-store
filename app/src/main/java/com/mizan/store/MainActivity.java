@@ -3,10 +3,8 @@ package com.mizan.store;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.DownloadManager;
-import android.app.KeyguardManager;
 import android.print.PrintManager;
-import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.hardware.fingerprint.FingerprintManager;
 import android.net.Uri;
@@ -27,9 +25,7 @@ import android.widget.Toast;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.HashMap;
 import java.util.Locale;
-import java.util.Map;
 
 public class MainActivity extends Activity {
     private static final int CAMERA_REQUEST = 42;
@@ -77,6 +73,17 @@ public class MainActivity extends Activity {
     }
 
     private class AssetClient extends WebViewClient {
+        @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            if ("mizan.local".equals(uri.getHost())) return false;
+            if ("https".equals(uri.getScheme()) && "wa.me".equals(uri.getHost())) {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); }
+                catch (Exception ignored) { Toast.makeText(MainActivity.this, "تعذر فتح واتساب", Toast.LENGTH_SHORT).show(); }
+                return true;
+            }
+            return true;
+        }
+
         @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             if (!"mizan.local".equals(uri.getHost())) return super.shouldInterceptRequest(view, request);
@@ -107,6 +114,7 @@ public class MainActivity extends Activity {
         if (lower.endsWith(".css")) return "text/css";
         if (lower.endsWith(".js")) return "application/javascript";
         if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".ttf")) return "font/ttf";
         if (lower.endsWith(".json")) return "application/json";
         return "application/octet-stream";
     }

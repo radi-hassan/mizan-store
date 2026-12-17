@@ -1,6 +1,16 @@
 /* مِيزان — واجهة المتجر المحلية. تحفظ البيانات داخل المتصفح وتعمل دون اتصال. */
 import { icon } from './icons.js';
-import { esc, toast } from './ui.js';
+
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+function toast(message, type = '') {
+  const box = document.getElementById('toasts');
+  if (!box) return;
+  const notice = document.createElement('div');
+  notice.className = `toast ${type}`;
+  notice.textContent = message;
+  box.append(notice);
+  setTimeout(() => notice.remove(), type === 'err' ? 5000 : 3200);
+}
 
 const STORAGE_KEY = 'mizan-store-v1';
 const CURRENCIES = { YER: 'ر.ي', SAR: 'ر.س' };
@@ -9,31 +19,11 @@ const now = () => new Date().toISOString();
 const id = (prefix) => `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 const money = (value, currency = 'YER') => `${Number(value || 0).toLocaleString('ar-EG-u-nu-latn')} ${CURRENCIES[currency] || currency}`;
 const date = (value) => value ? new Date(value).toLocaleDateString('ar-EG-u-nu-latn', { year: 'numeric', month: 'short', day: 'numeric' }) : '—';
-const monthDate = (value) => value ? new Date(value).toISOString().slice(0, 7) : '';
 const yearNow = new Date().getFullYear();
 
 const seed = {
-  settings: { storeName: 'متجر مِيزان', owner: 'صاحب المتجر', phone: '', currency: 'YER', sound: true, voice: false, lock: false, pin: '', theme: 'light', lastBackup: null },
-  products: [
-    { id: 'p_water', name: 'مياه صفا', barcode: '628100100001', category: 'مشروبات', unit: 'كرتون', stock: 28, minStock: 5, cost: 4200, price: 5000, currency: 'YER', supplierId: 's_wholesale', active: true, createdAt: now() },
-    { id: 'p_coffee', name: 'قهوة عربية', barcode: '628100100002', category: 'مواد غذائية', unit: 'كيلو', stock: 9, minStock: 3, cost: 18500, price: 22000, currency: 'YER', supplierId: 's_food', active: true, createdAt: now() },
-    { id: 'p_battery', name: 'بطارية هاتف', barcode: '628100100003', category: 'إكسسوارات', unit: 'قطعة', stock: 3, minStock: 5, cost: 35, price: 50, currency: 'SAR', supplierId: 's_devices', active: true, createdAt: now() },
-  ],
-  customers: [
-    { id: 'c_ahmed', name: 'أحمد علي', phone: '777 123 456', currency: 'YER', note: 'يسدد نهاية كل شهر', createdAt: now() },
-    { id: 'c_salem', name: 'سالم محمد', phone: '778 654 321', currency: 'SAR', note: '', createdAt: now() },
-  ],
-  suppliers: [
-    { id: 's_wholesale', name: 'محلات الجملة الحديثة', phone: '01 234 567', currency: 'YER', note: 'السداد نهاية الشهر', createdAt: now() },
-    { id: 's_food', name: 'مؤسسة الخير للمواد الغذائية', phone: '777 555 111', currency: 'YER', note: '', createdAt: now() },
-    { id: 's_devices', name: 'مركز التقنية', phone: '055 111 222', currency: 'SAR', note: '', createdAt: now() },
-  ],
-  sales: [
-    { id: 'sale_demo', code: 'INV-1001', customerId: 'c_ahmed', items: [{ productId: 'p_water', name: 'مياه صفا', qty: 2, price: 5000, currency: 'YER' }], total: 10000, paid: 3000, currency: 'YER', createdAt: now(), note: '' },
-  ],
-  purchases: [
-    { id: 'buy_demo', code: 'PUR-2001', supplierId: 's_wholesale', items: [{ productId: 'p_water', name: 'مياه صفا', qty: 10, price: 4200, currency: 'YER' }], total: 42000, paid: 20000, currency: 'YER', createdAt: now(), note: '' },
-  ],
+  settings: { storeName: 'متجري', owner: 'صاحب المتجر', phone: '', currency: 'YER', sound: true, voice: false, lock: false, pin: '', theme: 'light', lastBackup: null },
+  products: [], customers: [], suppliers: [], sales: [], purchases: [],
   payments: [], expenses: [], backups: [], files: [], logs: [],
 };
 
@@ -74,7 +64,6 @@ function balanceForSupplier(supplierId, currency) {
   const payments = data.payments.filter((x) => x.type === 'supplier' && x.accountId === supplierId && x.currency === currency).reduce((s, x) => s + Number(x.amount || 0), 0);
   return purchases - payments;
 }
-function stock(productId) { return Number(data.products.find((x) => x.id === productId)?.stock || 0); }
 function product(idValue) { return data.products.find((x) => x.id === idValue); }
 function customer(idValue) { return data.customers.find((x) => x.id === idValue); }
 function supplier(idValue) { return data.suppliers.find((x) => x.id === idValue); }
@@ -96,7 +85,7 @@ function layout(content) {
       <div class="m-brand"><span class="m-brand-mark">م</span><span><b>مِيزان</b><small>إدارة متجرك بسهولة</small></span></div>
       <div class="m-store-mini"><span class="m-store-avatar">${esc((data.settings.storeName || 'م').slice(0, 1))}</span><span><b>${esc(data.settings.storeName)}</b><small>حساب محلي آمن</small></span></div>
       <nav class="m-sidebar-nav"><small class="m-nav-title">الرئيسية</small>${navItem('dashboard', 'نظرة عامة', 'grid')}${navItem('sales', 'المبيعات', 'cart')}${navItem('products', 'المنتجات والمخزون', 'box')}<small class="m-nav-title">الحسابات</small>${navItem('customers', 'العملاء والديون', 'users')}${navItem('suppliers', 'الموردون والمشتريات', 'layers')}${navItem('reports', 'التقارير', 'chart')}<small class="m-nav-title">الأدوات</small>${navItem('files', 'الملفات والنسخ', 'folder')}${navItem('settings', 'الإعدادات', 'settings')}</nav>
-      <div class="m-sidebar-foot"><button class="m-support" data-action="support">${icon('heart')} <span>التطبيق مجاني — ادعم التطوير</span></button><button class="m-lock-link" data-action="lock-now">${icon('lock')} قفل التطبيق</button></div>
+      <div class="m-sidebar-foot"><a class="m-support" href="https://wa.me/message/2PLXHUZRAG2HJ1" data-support>${icon('heart')} <span>تواصل معي عبر واتساب</span></a><button class="m-lock-link" data-action="lock-now">${icon('lock')} قفل التطبيق</button></div>
     </aside>
     <div class="m-main-wrap"><header class="m-topbar"><button class="m-mobile-menu" data-action="toggle-menu">${icon('menu')}</button><div class="m-search"><span>${icon('search')}</span><input id="global-search" value="${esc(search)}" placeholder="ابحث عن منتج، عميل أو مورد..." autocomplete="off"><div id="global-results"></div></div><div class="m-top-actions"><button class="m-icon-btn" data-action="notifications" title="التنبيهات">${icon('bell')}<i class="m-notif-dot"></i></button><button class="m-profile" data-action="navigate" data-view="settings"><span class="m-avatar">${esc((data.settings.owner || 'ص').slice(0, 1))}</span><span><b>${esc(data.settings.owner || 'صاحب المتجر')}</b><small>صاحب المتجر</small></span>${icon('chevron')}</button></div></header><main class="m-content">${content}</main></div><div id="m-modal-root"></div></div>`;
 }
@@ -106,13 +95,12 @@ function currencyPills(items, field = 'total') { return totalByCurrency(items, f
 
 function dashboard() {
   const sales = data.sales; const purchases = data.purchases; const low = data.products.filter((p) => p.stock <= p.minStock);
-  const dueCustomers = Object.keys(CURRENCIES).map((c) => balanceForCustomer(undefined, c));
-  const customerDue = data.customers.reduce((s, c) => s + Math.max(0, balanceForCustomer(c.id, c.currency)), 0);
-  const supplierDue = data.suppliers.reduce((s, s1) => s + Math.max(0, balanceForSupplier(s1.id, s1.currency)), 0);
+  const customerDue = data.customers.map((c) => ({ currency: c.currency, total: Math.max(0, balanceForCustomer(c.id, c.currency)) }));
+  const supplierDue = data.suppliers.map((s) => ({ currency: s.currency, total: Math.max(0, balanceForSupplier(s.id, s.currency)) }));
   const recent = [...sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
   return `${header('نظرة عامة', `مرحباً ${esc((data.settings.owner || 'بك').split(' ')[0])}، هذه ملخص حركة متجرك اليوم.`, `<button class="m-btn primary" data-action="open-sale">${icon('plus')} بيع جديد</button>`)}
     <div class="m-welcome"><div><span class="m-eyebrow">ملخص اليوم</span><h2>كل حساباتك في مكان واحد</h2><p>تابع المخزون، المبيعات، والديون بسرعة ووضوح.</p></div><div class="m-welcome-art"><span>ر.ي</span><span>ر.س</span><div></div></div></div>
-    <div class="m-stats">${stat('cart', 'مبيعات اليوم', currencyPills(sales), `${sales.length} فاتورة مسجلة`, 'teal')}${stat('users', 'ديون العملاء', money(customerDue, 'YER'), `${data.customers.length} ملفات عملاء`, 'orange')}${stat('layers', 'للموردين', money(supplierDue, 'YER'), `${data.suppliers.length} موردين`, 'purple')}${stat('box', 'المنتجات', data.products.length.toLocaleString('ar-EG-u-nu-latn'), `${low.length} تحتاج إعادة تعبئة`, 'blue')}</div>
+    <div class="m-stats">${stat('cart', 'مبيعات اليوم', currencyPills(sales), `${sales.length} فاتورة مسجلة`, 'teal')}${stat('users', 'ديون العملاء', currencyPills(customerDue), `${data.customers.length} ملفات عملاء`, 'orange')}${stat('layers', 'للموردين', currencyPills(supplierDue), `${data.suppliers.length} موردين`, 'purple')}${stat('box', 'المنتجات', data.products.length.toLocaleString('ar-EG-u-nu-latn'), `${low.length} تحتاج إعادة تعبئة`, 'blue')}</div>
     <div class="m-dashboard-grid"><section class="m-card"><div class="m-card-head"><div><h3>آخر المبيعات</h3><p>أحدث الفواتير المسجلة في المتجر</p></div><button class="m-link" data-action="navigate" data-view="sales">عرض الكل ${icon('arrowL')}</button></div>${recent.length ? `<div class="m-table-wrap"><table class="m-table"><thead><tr><th>رقم الفاتورة</th><th>العميل</th><th>التاريخ</th><th>الإجمالي</th><th>الحالة</th></tr></thead><tbody>${recent.map((x) => `<tr><td><b>${esc(x.code)}</b></td><td>${esc(customer(x.customerId)?.name || 'عميل نقدي')}</td><td>${date(x.createdAt)}</td><td class="amount">${money(x.total, x.currency)}</td><td><span class="m-status success">مكتملة</span></td></tr>`).join('')}</tbody></table></div>` : empty('cart', 'لا توجد مبيعات بعد', 'ابدأ أول عملية بيع الآن.')}</section><section class="m-card"><div class="m-card-head"><div><h3>تنبيهات المخزون</h3><p>منتجات تحتاج انتباهك</p></div><button class="m-link" data-action="navigate" data-view="products">المخزون ${icon('arrowL')}</button></div>${low.length ? `<div class="m-alert-list">${low.slice(0, 4).map((p) => `<div class="m-alert-row"><span class="m-product-dot">${icon('box')}</span><div><b>${esc(p.name)}</b><small>المتبقي ${p.stock} ${esc(p.unit)}</small></div><span class="m-status warning">منخفض</span></div>`).join('')}</div>` : empty('check', 'المخزون ممتاز', 'لا توجد منتجات منخفضة الكمية.')}</section></div>
     <div class="m-quick-row"><button data-action="open-product" class="m-quick-card"><span class="green">${icon('box')}</span><b>إضافة منتج</b><small>سجل بضاعة جديدة</small>${icon('arrowL')}</button><button data-action="open-customer" class="m-quick-card"><span class="orange">${icon('user')}</span><b>إضافة عميل</b><small>افتح ملف حساب جديد</small>${icon('arrowL')}</button><button data-action="open-supplier" class="m-quick-card"><span class="purple">${icon('layers')}</span><b>إضافة مورد</b><small>سجل محل الجملة</small>${icon('arrowL')}</button></div>`;
 }
@@ -156,7 +144,7 @@ function filesView() {
   const last = data.settings.lastBackup; return `${header('الملفات والنسخ الاحتياطية', 'احفظ بياناتك خارج التطبيق حتى لا تضيع عند الحذف أو فرمتة الهاتف.', `<button class="m-btn secondary" data-action="restore-backup">${icon('upload')} استرجاع نسخة</button><button class="m-btn primary" data-action="backup">${icon('download')} إنشاء نسخة الآن</button>`)}<div class="m-backup-banner"><span>${icon('shield')}</span><div><b>بياناتك محفوظة محلياً</b><p>يتم إنشاء تذكير تلقائي كل 24 ساعة. احفظ نسخة في التنزيلات أو Google Drive أو أرسلها لنفسك.</p></div><strong>${last ? `آخر نسخة ${date(last)}` : 'لم تنشئ نسخة بعد'}</strong></div><div class="m-file-grid"><section class="m-card"><div class="m-card-head"><div><h3>تصدير التقارير</h3><p>ملفات جاهزة للمشاركة والطباعة</p></div></div><div class="m-file-actions"><button data-action="print-report"><span class="green">${icon('file')}</span><b>تقرير المتجر PDF</b><small>المبيعات والمشتريات والأرصدة</small></button><button data-action="print-customers"><span class="orange">${icon('users')}</span><b>كشف العملاء PDF</b><small>قائمة الديون والتسديدات</small></button><button data-action="print-suppliers"><span class="purple">${icon('layers')}</span><b>كشف الموردين PDF</b><small>ديون المتجر للمحلات</small></button></div></section><section class="m-card"><div class="m-card-head"><div><h3>النسخ السابقة</h3><p>تخزين محلي للنسخ التي أنشأتها</p></div></div>${data.backups.length ? `<div class="m-backup-list">${data.backups.slice(0, 6).map((b) => `<div><span>${icon('archive')}</span><b>${date(b.date)}</b><small>${b.count} سجل</small><button class="m-icon-btn small" data-action="download-backup" data-id="${b.id}">${icon('download')}</button></div>`).join('')}</div>` : empty('archive', 'لا توجد نسخ سابقة', 'أنشئ نسخة احتياطية الآن.')}</section></div><input id="restore-file" type="file" accept="application/json" hidden>`;
 }
 function settingsView() {
-  return `${header('الإعدادات', 'خصص المتجر، العملات، الأصوات والحماية كما يناسبك.', `<button class="m-btn primary" data-action="save-settings">${icon('check')} حفظ الإعدادات</button>`)}<div class="m-settings-grid"><section class="m-card"><div class="m-card-head"><div><h3>بيانات المتجر</h3><p>تظهر هذه البيانات في الفواتير والتقارير</p></div></div><div class="m-form-grid"><label>اسم المتجر<input id="setting-store" value="${esc(data.settings.storeName)}"></label><label>اسم صاحب المتجر<input id="setting-owner" value="${esc(data.settings.owner)}"></label><label>رقم الهاتف<input id="setting-phone" dir="ltr" value="${esc(data.settings.phone)}"></label><label>العملة الافتراضية<select id="setting-currency"><option value="YER" ${data.settings.currency === 'YER' ? 'selected' : ''}>الريال اليمني</option><option value="SAR" ${data.settings.currency === 'SAR' ? 'selected' : ''}>الريال السعودي</option></select></label></div></section><section class="m-card"><div class="m-card-head"><div><h3>الأصوات والتنبيهات</h3><p>تنبيهات محلية تساعدك أثناء العمل</p></div></div><label class="m-switch-row"><span><b>صوت المسح والتنبيهات</b><small>صوت عند نجاح قراءة الباركود أو تسجيل عملية</small></span><input id="setting-sound" type="checkbox" ${data.settings.sound ? 'checked' : ''}><i></i></label><label class="m-switch-row"><span><b>إرشاد صوتي</b><small>قراءة التنبيهات داخل التطبيق بصوت عربي</small></span><input id="setting-voice" type="checkbox" ${data.settings.voice ? 'checked' : ''}><i></i></label><label class="m-switch-row"><span><b>الوضع الليلي</b><small>مظهر مريح للاستخدام ليلاً</small></span><input id="setting-dark" type="checkbox" ${data.settings.theme === 'dark' ? 'checked' : ''}><i></i></label></section><section class="m-card"><div class="m-card-head"><div><h3>قفل التطبيق</h3><p>استخدم رمزاً وبصمة الهاتف عند توفرها</p></div><span class="m-security-icon">${icon('lock')}</span></div><div class="m-lock-box"><div><b>${data.settings.pin ? 'الرمز السري مفعل' : 'أضف رمزاً احتياطياً'}</b><small>يمكن استخدام بصمة الجهاز من شاشة القفل عند دعم المتصفح لها.</small></div><div class="m-row-actions"><button class="m-btn tiny" data-action="set-pin">${icon('lock')} ${data.settings.pin ? 'تغيير الرمز' : 'تفعيل الرمز'}</button><button class="m-btn tiny secondary" data-action="biometric">${icon('fingerprint')} تجربة بصمة الجهاز</button></div></div></section><section class="m-card m-subscription-card"><span class="m-sparkle">✦</span><div><h3>التطبيق مجاني للجميع</h3><p>الوظائف الأساسية وبياناتك المحلية لا تتوقف. إذا أفادك مِيزان يمكنك دعم التطوير باشتراك رمزي اختياري.</p></div><button class="m-btn ghost" data-action="support">دعم التطوير</button></section></div>`;
+  return `${header('الإعدادات', 'خصص المتجر، العملات، الأصوات والحماية كما يناسبك.', `<button class="m-btn primary" data-action="save-settings">${icon('check')} حفظ الإعدادات</button>`)}<div class="m-settings-grid"><section class="m-card"><div class="m-card-head"><div><h3>بيانات المتجر</h3><p>تظهر هذه البيانات في الفواتير والتقارير</p></div></div><div class="m-form-grid"><label>اسم المتجر<input id="setting-store" value="${esc(data.settings.storeName)}"></label><label>اسم صاحب المتجر<input id="setting-owner" value="${esc(data.settings.owner)}"></label><label>رقم الهاتف<input id="setting-phone" dir="ltr" value="${esc(data.settings.phone)}"></label><label>العملة الافتراضية<select id="setting-currency"><option value="YER" ${data.settings.currency === 'YER' ? 'selected' : ''}>الريال اليمني</option><option value="SAR" ${data.settings.currency === 'SAR' ? 'selected' : ''}>الريال السعودي</option></select></label></div></section><section class="m-card"><div class="m-card-head"><div><h3>الأصوات والتنبيهات</h3><p>تنبيهات محلية تساعدك أثناء العمل</p></div></div><label class="m-switch-row"><span><b>صوت المسح والتنبيهات</b><small>صوت عند نجاح قراءة الباركود أو تسجيل عملية</small></span><input id="setting-sound" type="checkbox" ${data.settings.sound ? 'checked' : ''}><i></i></label><label class="m-switch-row"><span><b>إرشاد صوتي</b><small>قراءة التنبيهات داخل التطبيق بصوت عربي</small></span><input id="setting-voice" type="checkbox" ${data.settings.voice ? 'checked' : ''}><i></i></label><label class="m-switch-row"><span><b>الوضع الليلي</b><small>مظهر مريح للاستخدام ليلاً</small></span><input id="setting-dark" type="checkbox" ${data.settings.theme === 'dark' ? 'checked' : ''}><i></i></label></section><section class="m-card"><div class="m-card-head"><div><h3>قفل التطبيق</h3><p>استخدم رمزاً وبصمة الهاتف عند توفرها</p></div><span class="m-security-icon">${icon('lock')}</span></div><div class="m-lock-box"><div><b>${data.settings.pin ? 'الرمز السري مفعل' : 'أضف رمزاً احتياطياً'}</b><small>يمكن استخدام بصمة الجهاز من شاشة القفل عند دعم المتصفح لها.</small></div><div class="m-row-actions"><button class="m-btn tiny" data-action="set-pin">${icon('lock')} ${data.settings.pin ? 'تغيير الرمز' : 'تفعيل الرمز'}</button><button class="m-btn tiny secondary" data-action="biometric">${icon('fingerprint')} تجربة بصمة الجهاز</button></div></div></section><section class="m-card m-subscription-card"><span class="m-sparkle">✦</span><div><h3>التطبيق مجاني للجميع</h3><p>الوظائف الأساسية وبياناتك المحلية لا تتوقف. إذا أفادك مِيزان يمكنك دعم التطوير باشتراك رمزي اختياري.</p></div><a class="m-btn ghost" href="https://wa.me/message/2PLXHUZRAG2HJ1">تواصل عبر واتساب</a></section></div>`;
 }
 
 function selectOptions(list, label, selectedId = '') { return `<option value="">${label}</option>${list.map((x) => `<option value="${x.id}" ${selectedId === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}`; }
@@ -246,7 +234,6 @@ function bind() {
     const record = data.backups.find((b) => b.id === el.dataset.id); if (!record) return;
     const text = JSON.stringify(record.snapshot, null, 2); if (window.AndroidBridge?.saveTextFile) window.AndroidBridge.saveTextFile(`mizan-backup-${record.date.slice(0, 10)}.json`, text, 'application/json'); else { const blob = new Blob([text], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `mizan-backup-${record.date.slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(a.href); }
   }));
-  root.querySelectorAll('[data-action="support"]').forEach((el) => el.addEventListener('click', () => notify('شكراً لدعمك — سيبقى التطبيق الأساسي مجانياً للجميع', 'ok')));
   root.querySelectorAll('[data-action="print-customer"]').forEach((el) => el.addEventListener('click', () => printCustomer(el.dataset.id)));
   root.querySelectorAll('[data-action="print-supplier"]').forEach((el) => el.addEventListener('click', () => printSupplier(el.dataset.id)));
   root.querySelectorAll('[data-action="print-report"]').forEach((el) => el.addEventListener('click', printReport));
