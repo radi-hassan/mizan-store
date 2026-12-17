@@ -60,6 +60,33 @@ jobs:
           name: mizan-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
 
+      - name: Enable KVM for Android verification
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Verify checkout on Android WebView
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back emulated
+          script: |
+            adb install -r app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -W -n com.mizan.store/.MainActivity
+            node scripts/android-smoke.mjs
+
+      - name: Upload Android verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-verification
+          path: verification/
+          if-no-files-found: ignore
+
       - name: Publish GitHub release APK
         if: github.ref == 'refs/heads/master'
         env:
@@ -73,4 +100,4 @@ jobs:
               --target "$GITHUB_SHA" --title "مِيزان APK" \
               --notes-file RELEASE_NOTES.md --prerelease
           fi
-          gh release edit latest --title "مِيزان 1.1.0" --notes-file RELEASE_NOTES.md
+          gh release edit latest --title "مِيزان 1.2.0" --notes-file RELEASE_NOTES.md

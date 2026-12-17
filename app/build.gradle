@@ -1,7 +1,7 @@
 plugins { id 'com.android.application' }
 
 android { namespace 'com.mizan.store'; compileSdk 30
-    defaultConfig { applicationId 'com.mizan.store'; minSdk 23; targetSdk 30; versionCode 2; versionName '1.1.0' }
+    defaultConfig { applicationId 'com.mizan.store'; minSdk 23; targetSdk 30; versionCode 3; versionName '1.2.0' }
     compileOptions { coreLibraryDesugaringEnabled true; sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
     buildTypes { release { minifyEnabled false; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro' } }
 }

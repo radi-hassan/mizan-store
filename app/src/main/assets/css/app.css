@@ -1,4 +1,24 @@
 /* مِيزان — تنسيقات واجهة التطبيق فقط */
+/* شاشات التشغيل: الفواتير والجرد والتقارير */
+.m-held { margin-bottom:16px; }
+.m-held h3 { font-size:.9rem; margin:0 0 12px; }
+.m-held .m-btn { margin:4px; }
+.m-receipt h2,.m-receipt h3,.m-receipt > p { margin:5px 0; }
+.m-receipt > small { display:block; text-align:center; padding:16px 0 0; color:var(--m-muted); }
+.m-receipt .m-table { min-width:0; font-size:.76rem; }
+.m-receipt .m-table td,.m-receipt .m-table th { white-space:normal; padding:10px 6px; }
+.m-receipt dl,.m-report-values { display:grid; gap:0; margin:16px 0; }
+.m-receipt dl > div,.m-report-values > div { display:flex; justify-content:space-between; gap:14px; padding:9px 0; border-bottom:1px solid var(--m-line); }
+.m-receipt dt,.m-report-values dt { color:var(--m-muted); font-size:.79rem; }
+.m-receipt dd,.m-report-values dd { margin:0; font-weight:800; font-size:.85rem; text-align:end; }
+.m-retail-reports { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin:16px 0; }
+.m-retail-reports h3 { margin:0 0 12px; color:var(--m-teal); }
+.m-report-filters { display:flex; gap:12px; flex-wrap:wrap; align-items:end; }
+.m-report-filters label { flex:1; min-width:140px; font-size:.8rem; }
+.m-cart-qty input[data-cart-qty] { width:65px; padding:7px 3px; text-align:center; direction:ltr; min-height:40px; }
+.m-modal-actions { flex-wrap:wrap; }
+html[data-theme="dark"] .m-receipt .m-table th { background:#223248; color:#cbd8e8; }
+@media (max-width:760px) { .m-retail-reports { grid-template-columns:1fr; }.m-cart-qty button { min-width:32px; min-height:38px; }.m-cart-qty { gap:3px; }.m-modal .m-modal-actions .m-btn { min-height:44px; }.m-modal { max-height:94dvh; }.m-receipt dd { font-size:.78rem; } }
 @font-face { font-family:Cairo; src:url('../fonts/cairo-regular.ttf') format('truetype'); font-weight:400 600; font-display:swap; }
 @font-face { font-family:Cairo; src:url('../fonts/cairo-bold.ttf') format('truetype'); font-weight:700 900; font-display:swap; }
 :root { --m-ink:#172033; --m-muted:#7b879a; --m-line:#e8edf3; --m-bg:#f7f9fc; --m-teal:#16a394; --m-teal-dark:#087d70; --m-purple:#7d67d9; --m-orange:#ee9a43; --font:"Cairo","Segoe UI",Tahoma,sans-serif; }

@@ -12,6 +12,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.os.ParcelFileDescriptor;
+import android.util.AtomicFile;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
@@ -38,6 +41,9 @@ import java.util.List;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
@@ -55,6 +61,8 @@ public class MainActivity extends Activity {
     private String lastBarcode = "";
     private long lastBarcodeSeen;
     private CancellationSignal fingerprintCancellation;
+    private final Object storeLock = new Object();
+    private boolean pickerActive;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override protected void onCreate(Bundle state) {
@@ -74,6 +82,7 @@ public class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         settings.setTextZoom(100);
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true);
         if (Build.VERSION.SDK_INT >= 29) settings.setForceDark(WebSettings.FORCE_DARK_OFF);
         webView.addJavascriptInterface(new MizanBridge(), "AndroidBridge");
         webView.setWebViewClient(new AssetClient());
@@ -90,12 +99,14 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         if (barcodeView != null) barcodeView.pause();
+        if (!pickerActive) webView.evaluateJavascript("window.onMizanPause && window.onMizanPause()", null);
         super.onPause();
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (barcodeView != null) barcodeView.resume();
+        pickerActive = false;
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent intent) {
@@ -230,6 +241,7 @@ public class MainActivity extends Activity {
                 chooser.addCategory(Intent.CATEGORY_OPENABLE);
                 chooser.setType("*/*");
                 startActivityForResult(chooser, FILE_REQUEST);
+                pickerActive = true;
                 return true;
             } catch (Exception error) { fileCallback = null; return false; }
         }
@@ -255,11 +267,29 @@ public class MainActivity extends Activity {
 
     public class MizanBridge {
         @JavascriptInterface public String loadStore() {
-            return getSharedPreferences("mizan_local", MODE_PRIVATE).getString("state", "");
+            synchronized (storeLock) {
+                AtomicFile store = new AtomicFile(new File(getFilesDir(), "mizan-state.json"));
+                try (InputStream in = store.openRead(); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[8192]; int length;
+                    while ((length = in.read(buffer)) != -1) bytes.write(buffer, 0, length);
+                    String json = bytes.toString("UTF-8");
+                    new org.json.JSONObject(json);
+                    return json;
+                } catch (Exception ignored) { return getSharedPreferences("mizan_local", MODE_PRIVATE).getString("state", ""); }
+            }
         }
 
         @JavascriptInterface public boolean saveStore(String json) {
-            return getSharedPreferences("mizan_local", MODE_PRIVATE).edit().putString("state", json).commit();
+            synchronized (storeLock) {
+                AtomicFile store = new AtomicFile(new File(getFilesDir(), "mizan-state.json"));
+                FileOutputStream out = null;
+                try {
+                    org.json.JSONObject state = new org.json.JSONObject(json);
+                    if (!state.has("products")) return false;
+                    out = store.startWrite(); out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    store.finishWrite(out); return true;
+                } catch (Exception error) { if (out != null) store.failWrite(out); return false; }
+            }
         }
 
         @JavascriptInterface public void scanBarcode() {
@@ -301,7 +331,13 @@ public class MainActivity extends Activity {
                 PrintManager printManager = (PrintManager) getSystemService(PRINT_SERVICE);
                 if (printManager == null || webView == null) return;
                 PrintAttributes attributes = new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build();
-                printManager.print(title == null ? "Mizan" : title, webView.createPrintDocumentAdapter(title), attributes);
+                PrintDocumentAdapter delegate = webView.createPrintDocumentAdapter(title == null ? "Mizan" : title);
+                printManager.print(title == null ? "Mizan" : title, new PrintDocumentAdapter() {
+                    @Override public void onStart() { delegate.onStart(); }
+                    @Override public void onLayout(PrintAttributes oldAttributes, PrintAttributes newAttributes, CancellationSignal cancellation, LayoutResultCallback callback, Bundle extras) { delegate.onLayout(oldAttributes, newAttributes, cancellation, callback, extras); }
+                    @Override public void onWrite(android.print.PageRange[] pages, ParcelFileDescriptor destination, CancellationSignal cancellation, WriteResultCallback callback) { delegate.onWrite(pages, destination, cancellation, callback); }
+                    @Override public void onFinish() { delegate.onFinish(); if (webView != null) webView.evaluateJavascript("window.onMizanPrintFinished && window.onMizanPrintFinished()", null); }
+                }, attributes);
             });
         }
 
@@ -314,6 +350,7 @@ public class MainActivity extends Activity {
                     save.putExtra(Intent.EXTRA_TITLE, fileName);
                     pendingExport = text;
                     startActivityForResult(save, EXPORT_REQUEST);
+                    pickerActive = true;
                 } catch (Exception error) { pendingExport = null; Toast.makeText(MainActivity.this, "تعذر فتح حفظ الملف", Toast.LENGTH_SHORT).show(); }
             });
         }

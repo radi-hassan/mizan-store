@@ -5,17 +5,19 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { test } from 'node:test';
+import * as core from '../app/src/main/assets/js/store-core.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (await readFile(resolve(here, '../app/src/main/assets/js/store-app.js'), 'utf8'))
   .replace("import { icon } from './icons.js';", 'const icon = () => "";')
   .replace("import { installSelectPicker } from './select-picker.js';", '')
+  .replace("import * as core from './store-core.js';", '')
   .replace('export function mountStoreApp', 'function mountStoreApp');
 const pickerSource = (await readFile(resolve(here, '../app/src/main/assets/js/select-picker.js'), 'utf8'))
   .replace('export function installSelectPicker', 'function installSelectPicker');
 
 function fixture({ products = [], customers = [], android = {} } = {}) {
-  const dom = new JSDOM('<!doctype html><html><body><div id="app"></div><div id="toasts"></div><div id="m-modal-root"></div></body></html>', { url: 'https://mizan.local/assets/mizan.html' });
+  const dom = new JSDOM('<!doctype html><html><body><div id="app"></div><div id="toasts"></div></body></html>', { url: 'https://mizan.local/assets/mizan.html' });
   const { window } = dom;
   const local = window.localStorage;
   let stored = null;
@@ -26,12 +28,12 @@ function fixture({ products = [], customers = [], android = {} } = {}) {
     ...android,
   };
   const context = vm.createContext({
-    console, Date, Math, JSON, String, Number, Object, Array, Map, Set, Promise,
+    console, Date, Math, JSON, String, Number, Object, Array, Map, Set, Promise, core,
     URL, Blob: window.Blob, FormData: window.FormData, Event: window.Event,
     document: window.document, window, localStorage: local, navigator: window.navigator,
-    setTimeout: (fn) => { fn(); return 0; }, requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 0, requestAnimationFrame: (fn) => fn(),
   });
-  vm.runInContext(`${pickerSource}\n${source}\n;globalThis.__test = { get data(){return data}, set data(v){data=v}, get saleCart(){return saleCart}, set saleCart(v){saleCart=v}, get cameraReturn(){return cameraReturn}, set cameraReturn(v){cameraReturn=v}, get pendingSaleScan(){return pendingSaleScan}, set pendingSaleScan(v){pendingSaleScan=v}, addSaleProduct, handleBarcode, handleSubmit, save, loadState, saleForm, refreshSaleCart, render, mountStoreApp, installSelectPicker };`, context);
+  vm.runInContext(`${pickerSource}\n${source}\n;globalThis.__test = { get data(){return data}, set data(v){data=v}, get saleCart(){return saleCart}, set saleCart(v){saleCart=v}, get cameraReturn(){return cameraReturn}, set cameraReturn(v){cameraReturn=v}, get pendingSaleScan(){return pendingSaleScan}, set pendingSaleScan(v){pendingSaleScan=v}, backup, maybeBackup, addSaleProduct, handleBarcode, handleSubmit, save, loadState, saleForm, refreshSaleCart, render, mountStoreApp, installSelectPicker };`, context);
   const api = context.__test;
   api.data.products = structuredClone(products);
   api.data.customers = structuredClone(customers);
@@ -160,8 +162,8 @@ test('opening several forms does not multiply cart quantity handlers', () => {
     form.elements.productId.value = 'p';
     form.querySelector('[data-action="add-sale-item"]').click();
     form.querySelector('[data-cart-action="increase"]').click();
-    assert.equal(f.api.saleCart[0].qty, 2);
-    form.querySelector('[data-action="close-modal"]').click();
+    assert.equal(f.api.saleCart[0].qty, (i + 1) * 2);
+    form.closest('.m-modal').querySelector('[data-action="close-modal"]').click();
   }
 });
 
@@ -215,4 +217,83 @@ test('product camera scan preserves fields already entered in the form', () => {
   assert.equal(form.elements.name.value, 'Water');
   assert.equal(form.elements.price.value, '200');
   assert.equal(form.elements.barcode.value, '12345678');
+});
+
+test('holding and resuming a ticket preserves quantities without reserving stock', () => {
+  const f = fixture({ products: [product('p')] });
+  const doc = f.window.document;
+  f.api.render(); doc.querySelector('[data-action="open-sale"]').click();
+  f.api.addSaleProduct(f.api.data.products[0], 2);
+  doc.querySelector('[data-retail="hold"]').click();
+  assert.equal(f.api.data.heldSales.length, 1, doc.querySelector('#toasts').textContent);
+  assert.equal(f.api.data.products[0].stock, 10);
+  assert.equal(f.api.data.checkoutDraft, null);
+  doc.querySelector('[data-retail="resume-held"]').click();
+  assert.equal(f.api.saleCart[0].qty, 2);
+  assert.equal(f.api.data.heldSales.length, 0);
+  assert.equal(f.api.data.checkoutDraft.cart[0].qty, 2);
+});
+
+test('discounted cash receipt and partial return work through the real forms', () => {
+  const f = fixture({ products: [product('p')] }), doc = f.window.document;
+  f.api.render(); doc.querySelector('[data-action="open-sale"]').click();
+  f.api.addSaleProduct(f.api.data.products[0], 2);
+  let form = doc.querySelector('#sale-form');
+  form.elements.discount.value = '4'; form.elements.discount.dispatchEvent(new f.window.Event('input', { bubbles: true }));
+  form.elements.paid.value = '30'; form.elements.paid.dispatchEvent(new f.window.Event('input', { bubbles: true }));
+  form.requestSubmit();
+  assert.equal(f.api.data.sales[0].total, 20);
+  assert.equal(f.api.data.sales[0].change, 10);
+  assert.ok(doc.querySelector('.m-receipt').textContent.includes('INV-1001'));
+  doc.querySelector('[data-retail="return"]').click();
+  form = doc.querySelector('#return-form');
+  assert.ok(form, doc.querySelector('#toasts').textContent);
+  form.elements['return-0'].value = '1'; form.elements.reason.value = 'تالف عند الشراء';
+  form.requestSubmit();
+  assert.equal(f.api.data.returns[0].refund, 10);
+  assert.equal(f.api.data.products[0].stock, 9);
+  assert.ok(doc.querySelector('.m-receipt').textContent.includes('RET-1001'));
+});
+
+test('backup snapshot stays immutable and local copies have a bounded size', () => {
+  const f = fixture({ products: [product('p')] });
+  f.api.render(); f.api.backup(false);
+  f.api.data.products[0].stock = 1;
+  assert.equal(f.api.data.backups[0].snapshot.data.products[0].stock, 10);
+  for (let n = 0; n < 6; n++) f.api.backup(false);
+  assert.equal(f.api.data.backups.length, 3);
+});
+
+test('inventory count through UI preserves its reason and stock discrepancy', () => {
+  const f = fixture({ products: [product('p')] }), doc = f.window.document;
+  f.api.render(); doc.querySelector('[data-view="products"]').click();
+  doc.querySelector('[data-retail="stock"]').click();
+  const form = doc.querySelector('#stock-count-form');
+  form.elements.actual.value = '7'; form.elements.reason.value = 'جرد نهاية اليوم'; form.requestSubmit();
+  assert.equal(f.api.data.products[0].stock, 7);
+  assert.equal(f.api.data.stockMoves[0].delta, -3);
+  assert.equal(f.api.data.stockMoves[0].reason, 'جرد نهاية اليوم');
+});
+
+test('expense entry is saved and reports show independent currency summaries', () => {
+  const f = fixture(), doc = f.window.document;
+  f.api.render(); doc.querySelector('[data-view="reports"]').click();
+  doc.querySelector('[data-retail="expense"]').click();
+  const form = doc.querySelector('#expense-form');
+  form.elements.name.value = 'نقل البضاعة'; form.elements.amount.value = '50'; form.elements.currency.value = 'SAR'; form.requestSubmit();
+  assert.equal(f.api.data.expenses[0].total, 50);
+  assert.equal(f.api.data.expenses[0].currency, 'SAR');
+  assert.equal(doc.querySelectorAll('.m-retail-reports .m-card').length, 2);
+});
+
+test('saved checkout draft survives a new app context', () => {
+  const f = fixture({ products: [product('p')] }), doc = f.window.document;
+  f.api.render(); doc.querySelector('[data-action="open-sale"]').click();
+  f.api.addSaleProduct(f.api.data.products[0], 3);
+  const saved = f.stored;
+  const restored = fixture();
+  restored.window.AndroidBridge.loadStore = () => saved;
+  restored.api.data = restored.api.loadState();
+  assert.equal(restored.api.data.checkoutDraft.cart[0].qty, 3);
+  assert.ok(restored.api.data.checkoutDraft.fields.operationId);
 });

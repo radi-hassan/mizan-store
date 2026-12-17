@@ -1,6 +1,7 @@
 /* مِيزان — واجهة المتجر المحلية. تحفظ البيانات داخل المتصفح وتعمل دون اتصال. */
 import { icon } from './icons.js';
 import { installSelectPicker } from './select-picker.js';
+import * as core from './store-core.js';
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 function toast(message, type = '') {
@@ -25,7 +26,7 @@ const yearNow = new Date().getFullYear();
 const seed = {
   settings: { storeName: 'متجري', owner: 'صاحب المتجر', phone: '', currency: 'YER', sound: true, voice: false, lock: false, pin: '', theme: 'light', lastBackup: null },
   products: [], customers: [], suppliers: [], sales: [], purchases: [],
-  payments: [], expenses: [], backups: [], files: [], logs: [],
+  payments: [], expenses: [], backups: [], files: [], logs: [], returns: [], stockMoves: [], heldSales: [], checkoutDraft: null,
 };
 
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
@@ -50,7 +51,7 @@ function loadState() {
   return clone(seed);
 }
 function save() {
-  data.savedAt = Date.now();
+  data.savedAt = Math.max(Date.now(), Number(data.savedAt || 0) + 1);
   const snapshot = JSON.stringify(data);
   let persisted = false;
   try { localStorage.setItem(STORAGE_KEY, snapshot); persisted = true; } catch { /* نحاول تخزين Android */ }
@@ -74,9 +75,7 @@ function totalByCurrency(items, field = 'total') {
   return Object.keys(CURRENCIES).map((currency) => ({ currency, total: items.filter((x) => x.currency === currency).reduce((s, x) => s + Number(x[field] || 0), 0) }));
 }
 function balanceForCustomer(customerId, currency) {
-  const sales = data.sales.filter((x) => x.customerId === customerId && x.currency === currency).reduce((s, x) => s + Number(x.total || 0) - Number(x.paid || 0), 0);
-  const payments = data.payments.filter((x) => x.type === 'customer' && x.accountId === customerId && x.currency === currency).reduce((s, x) => s + Number(x.amount || 0), 0);
-  return sales - payments;
+  return core.accountBalance(data, 'customer', customerId, currency);
 }
 function balanceForSupplier(supplierId, currency) {
   const purchases = data.purchases.filter((x) => x.supplierId === supplierId && x.currency === currency).reduce((s, x) => s + Number(x.total || 0) - Number(x.paid || 0), 0);
@@ -95,11 +94,23 @@ let search = '';
 let locked = false;
 let cameraStream = null;
 let cameraReturn = null;
-let saleCart = [];
+let saleCart = clone(data.checkoutDraft?.cart || []);
 let pendingSaleScan = false;
-let saleDraft = {};
+let saleDraft = clone(data.checkoutDraft?.fields || {});
 let productDraft = {};
 let currencyFilter = 'all';
+let reportFrom = '';
+let reportTo = '';
+
+function commit(next) {
+  const previous = data;
+  try { data = next; save(); } catch (error) { data = previous; throw error; }
+}
+function transactionMeta(prefix) { return { id: id(prefix), createdAt: now() }; }
+function cartTotals() {
+  const discount = document.querySelector('#sale-form [name="discount"]')?.value ?? saleDraft.discount ?? 0;
+  try { return core.totals(saleCart, discount); } catch { return { ...core.totals(saleCart), invalid: true }; }
+}
 
 function applyTheme() {
   const dark = data.settings.theme === 'dark';
@@ -165,12 +176,95 @@ function supplierProfile(supplierId) {
   return `${header('ملف المورد', 'فواتير الشراء والدفعات والرصيد المستحق للمحل.', `<button class="m-btn ghost" data-action="back-suppliers">${icon('arrowR')} كل الموردين</button><button class="m-btn secondary" data-action="print-supplier" data-id="${s.id}">${icon('download')} كشف PDF</button><button class="m-btn primary" data-action="open-payment" data-type="supplier" data-id="${s.id}">${icon('wallet')} تسجيل دفعة</button>`)}<div class="m-profile-head supplier"><span class="m-avatar xl purple">${esc(s.name.slice(0, 1))}</span><div><h2>${esc(s.name)}</h2><p>${esc(s.phone || 'بدون رقم')} · ${currencyName[s.currency]}</p><div class="m-profile-note">${icon('note')} ${esc(s.note || 'لا توجد ملاحظات')}</div></div><div class="m-profile-balance supplier"><small>المستحق للمورد</small><b>${money(Math.max(0, balance), s.currency)}</b><span>${balance > 0 ? 'دين على المتجر' : 'لا يوجد مستحق'}</span></div></div><div class="m-profile-stats supplier"><div><small>إجمالي المشتريات</small><b>${money(purchases.reduce((x, p) => x + p.total, 0), s.currency)}</b></div><div><small>عدد الفواتير</small><b>${purchases.length}</b></div><div><small>إجمالي المدفوع</small><b>${money(payments.reduce((x, p) => x + p.amount, 0) + purchases.reduce((x, p) => x + p.paid, 0), s.currency)}</b></div><div><small>هذه السنة</small><b>${purchases.filter((x) => new Date(x.createdAt).getFullYear() === yearNow).length} عملية</b></div></div><section class="m-card"><div class="m-card-head"><div><h3>فواتير الشراء والدفعات</h3><p>سجل كامل لحساب المحل</p></div><div class="m-row-actions"><button class="m-btn tiny" data-action="edit-supplier" data-id="${s.id}">${icon('edit')} تعديل</button><button class="m-btn tiny primary" data-action="open-purchase" data-supplier="${s.id}">${icon('plus')} فاتورة شراء</button></div></div>${timeline.length ? `<div class="m-timeline">${timeline.map((x) => x.kind === 'purchase' ? `<div class="m-timeline-row"><span class="m-timeline-icon purchase">${icon('layers')}</span><div><b>فاتورة شراء ${esc(x.code)}</b><small>${date(x.at)} · ${x.paid ? `مدفوع ${money(x.paid, x.currency)}` : 'شراء آجل'}</small></div><strong>${money(x.total, x.currency)}</strong></div>` : `<div class="m-timeline-row"><span class="m-timeline-icon payment">${icon('check')}</span><div><b>دفعة للمورد</b><small>${date(x.at)}${x.note ? ` · ${esc(x.note)}` : ''}</small></div><strong class="positive">- ${money(x.amount, x.currency)}</strong></div>`).join('')}</div>` : empty('list', 'لا توجد حركة', 'ستظهر فواتير الشراء والدفعات هنا.')}</section>`;
 }
 function salesView() {
-  const list = [...data.sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  return `${header('المبيعات', 'أنشئ فاتورة جديدة وتابع المبيعات والمدفوعات.', `<button class="m-btn primary" data-action="open-sale">${icon('plus')} بيع جديد</button>`)}<section class="m-card"><div class="m-list-head"><b>فواتير البيع</b><span>${list.length} فاتورة</span></div><div class="m-table-wrap"><table class="m-table"><thead><tr><th>الفاتورة</th><th>العميل</th><th>الأصناف</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th><th>التاريخ</th></tr></thead><tbody>${list.map((x) => `<tr><td><b>${esc(x.code)}</b></td><td>${esc(customer(x.customerId)?.name || 'عميل نقدي')}</td><td>${x.items.length} أصناف</td><td>${money(x.total, x.currency)}</td><td class="positive">${money(x.paid, x.currency)}</td><td>${money(Math.max(0, x.total - x.paid), x.currency)}</td><td>${date(x.createdAt)}</td></tr>`).join('') || `<tr><td colspan="7">${empty('cart', 'لا توجد فواتير', 'ابدأ بعملية بيع جديدة.')}</td></tr>`}</tbody></table></div></section>`;
+  const q = search.toLowerCase();
+  const list = data.sales.filter((s) => `${s.code} ${s.customerName || customer(s.customerId)?.name || ''} ${s.items.map((line) => line.name).join(' ')}`.toLowerCase().includes(q));
+  return `${header('المبيعات والفواتير', 'افتح الإيصال، اطبعه أو سجل مرتجعاً مرتبطاً بالفاتورة.', `<button class="m-btn primary" data-action="open-sale">${icon('plus')} ${saleCart.length ? 'متابعة السلة المحفوظة' : 'بيع جديد'}</button>`)}
+    ${data.heldSales.length ? `<section class="m-card m-held"><h3>فواتير معلّقة — لا تخصم من المخزون</h3>${data.heldSales.map((ticket) => `<button class="m-btn secondary" data-retail="resume-held" data-id="${esc(ticket.id)}">${esc(ticket.name)} · ${ticket.cart.length} أصناف</button>`).join('')}</section>` : ''}
+    <div class="m-toolbar"><div class="m-inline-search">${icon('search')}<input data-local-search value="${esc(search)}" placeholder="رقم الفاتورة، العميل أو المنتج"></div><span>${list.length} فاتورة</span></div>
+    <section class="m-card"><div class="m-table-wrap"><table class="m-table"><thead><tr><th>الفاتورة</th><th>العميل</th><th>الإجمالي</th><th>المقبوض عند البيع</th><th>المرتجعات</th><th>التاريخ</th><th>الإيصال</th></tr></thead><tbody>${list.map((s) => `<tr><td><button class="m-link" data-retail="invoice" data-id="${esc(s.id)}">${esc(s.code)}</button></td><td>${esc(s.customerName || customer(s.customerId)?.name || 'عميل نقدي')}</td><td>${money(s.total, s.currency)}</td><td>${money(s.paid, s.currency)}</td><td>${money(data.returns.filter((r) => r.saleId === s.id).reduce((sum, r) => sum + r.total, 0), s.currency)}</td><td>${date(s.createdAt)}</td><td><button class="m-btn tiny secondary" data-retail="invoice" data-id="${esc(s.id)}">فتح</button></td></tr>`).join('') || '<tr><td colspan="7">لا توجد فواتير مطابقة</td></tr>'}</tbody></table></div></section>`;
+}
+function invoiceBody(sale) {
+  const returns = data.returns.filter((r) => r.saleId === sale.id);
+  return `<div class="m-receipt"><h2>${esc(data.settings.storeName)}</h2><p>${esc(data.settings.phone || '')}</p><h3>${esc(sale.code)}</h3><p>${date(sale.createdAt)} · ${esc(sale.customerName || customer(sale.customerId)?.name || 'عميل نقدي')}</p>
+    <div class="m-table-wrap"><table class="m-table"><thead><tr><th>المنتج</th><th>الكمية</th><th>السعر</th><th>الصافي</th><th>المرتجع</th></tr></thead><tbody>${sale.items.map((line, index) => `<tr><td>${esc(line.name)}</td><td>${line.qty} ${esc(line.unit || '')}</td><td>${money(line.price, sale.currency)}</td><td>${money(line.netTotal ?? core.round(line.qty * line.price), sale.currency)}</td><td>${core.returnedQuantity(data, sale.id, index)}</td></tr>`).join('')}</tbody></table></div>
+    <dl><div><dt>قبل الخصم</dt><dd>${money(sale.subtotal ?? sale.total, sale.currency)}</dd></div><div><dt>الخصم</dt><dd>${money(sale.discount || 0, sale.currency)}</dd></div><div><dt>إجمالي الفاتورة</dt><dd>${money(sale.total, sale.currency)}</dd></div><div><dt>المقبوض عند البيع</dt><dd>${money(sale.paid, sale.currency)}</dd></div><div><dt>المبلغ المستلم</dt><dd>${money(sale.tendered ?? sale.paid, sale.currency)}</dd></div><div><dt>الباقي للعميل</dt><dd>${money(sale.change || 0, sale.currency)}</dd></div><div><dt>طريقة السداد</dt><dd>${sale.method === 'transfer' ? 'تحويل مسجّل' : 'نقداً'}</dd></div></dl>
+    ${sale.customerId ? `<p class="m-form-hint">رصيد حساب العميل الحالي بعد التسديدات والمرتجعات: ${money(balanceForCustomer(sale.customerId, sale.currency), sale.currency)}</p>` : ''}
+    ${sale.note ? `<p>${esc(sale.note)}</p>` : ''}
+    ${returns.length ? `<h3>سجل المرتجعات</h3>${returns.map((r) => `<p>${esc(r.code)} · ${date(r.createdAt)} · ${money(r.total, r.currency)}<br>تخفيض الدين ${money(r.debtReduction, r.currency)} · المبلغ المعاد ${money(r.refund, r.currency)}<br>${esc(r.reason)}</p>`).join('')}` : ''}
+    <small>شكراً لتعاملكم معنا · مِيزان</small></div>`;
+}
+function invoiceView(saleId) {
+  const sale = data.sales.find((s) => s.id === saleId);
+  if (!sale) throw new Error('الفاتورة غير موجودة');
+  const canReturn = sale.items.some((line, index) => core.returnedQuantity(data, saleId, index) < line.qty);
+  return modal(`فاتورة ${esc(sale.code)}`, `${invoiceBody(sale)}<div class="m-modal-actions"><button class="m-btn secondary" data-retail="print-invoice" data-id="${esc(saleId)}">${icon('download')} طباعة / PDF</button>${canReturn ? `<button class="m-btn ghost" data-retail="return" data-id="${esc(saleId)}">تسجيل مرتجع</button>` : '<span class="m-status warning">مرتجعة بالكامل</span>'}</div>`, 'wide');
+}
+function returnForm(saleId) {
+  const sale = data.sales.find((s) => s.id === saleId);
+  return modal(`مرتجع ${esc(sale.code)}`, `<form id="return-form" data-sale="${esc(saleId)}" data-operation="${id('return')}" class="m-form-grid"><p class="m-form-hint full">تعود الكمية إلى المخزون. تُخصم القيمة من دين العميل أولاً، ويُعاد الباقي بنفس طريقة السداد المسجلة. راجع المبلغ قبل التأكيد.</p>${sale.items.map((line, index) => {
+    const remaining = core.round(line.qty - core.returnedQuantity(data, saleId, index), 3);
+    return remaining > 0 ? `<label>${esc(line.name)} — المتاح للإرجاع ${remaining}<input name="return-${index}" data-return-qty type="number" min="0" max="${remaining}" step="${['كيلو', 'لتر'].includes(line.unit) ? '.001' : '1'}" value="0"></label>` : '';
+  }).join('')}<label class="full">سبب الإرجاع<textarea name="reason" required placeholder="مثال: استرجاع العميل للمنتج"></textarea></label><div class="m-form-hint full" id="return-preview">حدد الكميات واكتب السبب لمراجعة المبلغ.</div><button class="m-btn primary full" type="submit">تأكيد المرتجع وإعادة الكميات</button></form>`, 'wide');
+}
+function retailReportsView() {
+  const rows = core.report(data, reportFrom, reportTo);
+  return `${header('التقارير والمصروفات', 'الربح يعتمد على تكلفة المنتج لحظة البيع، وكل عملة مستقلة.', `<button class="m-btn secondary" data-retail="print-financial">${icon('download')} طباعة الفترة</button><button class="m-btn primary" data-retail="expense">${icon('plus')} تسجيل مصروف</button>`)}
+    <section class="m-card m-report-filters"><label>من تاريخ<input type="date" data-report-from value="${esc(reportFrom)}"></label><label>إلى تاريخ<input type="date" data-report-to value="${esc(reportTo)}"></label><button class="m-btn ghost" data-retail="reset-period">كل الفترات</button></section>
+    <div class="m-retail-reports">${rows.map((row) => `<section class="m-card"><h3>${currencyName[row.currency]}</h3><dl class="m-report-values"><div><dt>المبيعات</dt><dd>${money(row.sales, row.currency)}</dd></div><div><dt>المرتجعات</dt><dd>${money(row.returns, row.currency)}</dd></div><div><dt>صافي المبيعات</dt><dd>${money(row.revenue, row.currency)}</dd></div><div><dt>تكلفة البضاعة المباعة</dt><dd>${row.unknownCosts ? 'بيانات تكلفة سابقة غير مكتملة' : money(row.cost, row.currency)}</dd></div><div><dt>الربح الإجمالي</dt><dd>${row.grossProfit === null ? 'غير متاح للفترة' : money(row.grossProfit, row.currency)}</dd></div><div><dt>المصروفات</dt><dd>${money(row.expenses, row.currency)}</dd></div><div><dt>الربح بعد المصروفات المسجلة</dt><dd>${row.netProfit === null ? 'غير متاح للفترة' : money(row.netProfit, row.currency)}</dd></div>${row.methods.map((method) => `<div><dt>صافي حركة ${method.method === 'cash' ? 'النقد' : 'التحويلات'}</dt><dd>${money(method.net, row.currency)}</dd></div>`).join('')}</dl><p class="m-form-hint">حركة النقد والتحويلات = المقبوضات − المدفوعات المسجلة؛ لا تمثل رصيد درج افتتاحياً أو تحققاً من البنك.</p>${row.unknownCosts ? '<p class="m-status warning">الفواتير القديمة لا تحفظ تكلفة وقت البيع؛ لن نخمن ربحها بسعر الشراء الحالي.</p>' : ''}</section>`).join('')}</div>
+    <section class="m-card"><h3>المصروفات المسجلة</h3>${data.expenses.filter((e) => (!reportFrom || e.createdAt.slice(0, 10) >= reportFrom) && (!reportTo || e.createdAt.slice(0, 10) <= reportTo)).map((e) => `<div class="m-timeline-row"><div><b>${esc(e.name || e.note)}</b><small>${date(e.createdAt)} · ${e.method === 'transfer' ? 'تحويل' : 'نقداً'}</small></div><strong>${money(e.total, e.currency)}</strong></div>`).join('') || '<p class="muted">لا توجد مصروفات في الفترة.</p>'}</section>`;
+}
+function expenseForm() {
+  return modal('تسجيل مصروف', `<form id="expense-form" data-operation="${id('expense')}" class="m-form-grid"><label class="full">البيان<input name="name" required placeholder="إيجار، كهرباء، نقل…"></label><label>المبلغ<input name="amount" type="number" min=".01" step=".01" required></label><label>العملة<select name="currency">${currencyOptions(data.settings.currency)}</select></label><label>طريقة الدفع<select name="method"><option value="cash">نقداً</option><option value="transfer">تحويل</option></select></label><button class="m-btn primary full" type="submit">تسجيل المصروف</button></form>`);
+}
+function inventoryForm(productId) {
+  const item = product(productId);
+  return modal(`جرد ${esc(item.name)}`, `<form id="stock-count-form" data-id="${esc(productId)}" data-operation="${id('count')}" class="m-form-grid"><p class="m-form-hint full">المسجل ${item.stock} ${esc(item.unit)}. أدخل العدد الفعلي؛ يحفظ الفرق والسبب في سجل المخزون.</p><label>الكمية الفعلية<input name="actual" type="number" min="0" step="${['كيلو', 'لتر'].includes(item.unit) ? '.001' : '1'}" value="${item.stock}" required></label><label>السبب<input name="reason" required placeholder="تلف، جرد، بضاعة افتتاحية…"></label><button class="m-btn primary full" type="submit">حفظ التسوية</button></form><h3>آخر حركات المخزون</h3>${data.stockMoves.filter((m) => m.productId === productId).slice(0, 30).map((m) => `<div class="m-timeline-row"><div><b>${esc(m.reason)}</b><small>${esc(m.ref)} · ${date(m.createdAt)}</small></div><strong>${m.delta > 0 ? '+' : ''}${m.delta} ← ${m.after}</strong></div>`).join('') || '<p class="muted">لم تسجل حركات بعد بدء هذا الإصدار.</p>'}`, 'wide');
+}
+function bindRetail(root) {
+  root.querySelectorAll('[data-action="edit-product"]').forEach((edit) => {
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'm-btn tiny secondary'; button.textContent = 'جرد'; button.dataset.retail = 'stock'; button.dataset.id = edit.dataset.id; edit.parentElement.append(button);
+  });
+  root.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-retail]');
+    if (!button || !root.contains(button)) return;
+    const action = button.dataset.retail, key = button.dataset.id;
+    try {
+      if (action === 'invoice') openModal(invoiceView(key));
+      if (action === 'print-invoice') { const sale = data.sales.find((s) => s.id === key); printDocument(`فاتورة ${sale.code}`, invoiceBody(sale)); }
+      if (action === 'return') openModal(returnForm(key));
+      if (action === 'stock') openModal(inventoryForm(key));
+      if (action === 'expense') openModal(expenseForm());
+      if (action === 'print-financial') printDocument(`تقرير ${reportFrom || 'البداية'} — ${reportTo || 'اليوم'}`, document.querySelector('.m-retail-reports').innerHTML);
+      if (action === 'reset-period') { reportFrom = ''; reportTo = ''; render(); }
+      if (action === 'hold') {
+        if (!saleCart.length) throw new Error('السلة فارغة');
+        rememberSale();
+        const next = clone(data), name = customer(saleDraft.customerId)?.name || `فاتورة ${next.heldSales.length + 1}`;
+        next.heldSales.unshift({ id: id('held'), name, cart: clone(saleCart), fields: clone(saleDraft), createdAt: now() });
+        next.checkoutDraft = null; commit(next);
+        saleCart = []; saleDraft = {}; document.getElementById('sale-form').remove(); closeModal(); view = 'sales'; render(); notify('عُلّقت الفاتورة دون خصم المخزون');
+      }
+      if (action === 'resume-held') {
+        if (saleCart.length) throw new Error('علّق السلة الحالية أو أفرغها قبل فتح فاتورة أخرى');
+        const ticket = data.heldSales.find((t) => t.id === key);
+        if (!ticket) throw new Error('الفاتورة المعلقة غير موجودة');
+        const next = clone(data); next.heldSales = next.heldSales.filter((t) => t.id !== key); next.checkoutDraft = { cart: ticket.cart, fields: ticket.fields }; commit(next);
+        saleCart = clone(ticket.cart); saleDraft = clone(ticket.fields); resumeSale();
+      }
+      if (action === 'discard') openModal(modal('تفريغ السلة؟', '<p>سيتم حذف أصناف السلة الحالية فقط. لن يتغير المخزون أو الفواتير المحفوظة.</p><button class="m-btn primary" data-retail="confirm-discard">تأكيد تفريغ السلة</button><button class="m-btn ghost" data-retail="keep-cart">العودة للسلة</button>'));
+      if (action === 'keep-cart') resumeSale();
+      if (action === 'confirm-discard') { const next = clone(data); next.checkoutDraft = null; commit(next); saleCart = []; saleDraft = {}; resumeSale(); }
+    } catch (error) { notify(error.message, 'err'); }
+  });
+  for (const [selector, key] of [['[data-report-from]', 'from'], ['[data-report-to]', 'to']]) root.querySelector(selector)?.addEventListener('change', (event) => {
+    const previous = [reportFrom, reportTo];
+    if (key === 'from') reportFrom = event.target.value; else reportTo = event.target.value;
+    if (reportFrom && reportTo && reportFrom > reportTo) { [reportFrom, reportTo] = previous; event.target.value = key === 'from' ? reportFrom : reportTo; notify('بداية الفترة يجب أن تسبق نهايتها', 'warn'); return; }
+    render();
+  });
 }
 function reportsView() {
-  const sales = data.sales; const purchases = data.purchases; const expenses = data.expenses; const max = Math.max(...[...sales, ...purchases].map((x) => x.total), 1);
-  return `${header('التقارير', 'صورة واضحة عن حركة متجرك وأرصدة العملاء والموردين.', `<button class="m-btn secondary" data-action="print-report">${icon('download')} تصدير التقرير</button>`)}<div class="m-report-grid"><section class="m-card"><div class="m-card-head"><div><h3>حركة المبيعات والمشتريات</h3><p>آخر العمليات المسجلة</p></div></div><div class="m-bars">${[...sales, ...purchases].slice(-8).map((x) => `<div class="m-bar-col"><span>${money(x.total, x.currency)}</span><div class="m-bar ${x.id.startsWith('sale') ? 'sale' : 'purchase'}" style="height:${Math.max(15, (x.total / max) * 150)}px"></div><small>${x.id.startsWith('sale') ? 'بيع' : 'شراء'}</small></div>`).join('') || empty('chart', 'لا توجد بيانات', 'ستظهر الحركة بعد تسجيل العمليات.')}</div></section><section class="m-card"><div class="m-card-head"><div><h3>ملخص الحسابات</h3><p>كل عملة بشكل مستقل</p></div></div><div class="m-report-list"><div><span class="green">${icon('arrowL')}</span><b>ديون العملاء</b><strong>${currencyPills(data.customers.map((c) => ({ currency: c.currency, total: Math.max(0, balanceForCustomer(c.id, c.currency)) })))}</strong></div><div><span class="purple">${icon('arrowR')}</span><b>ديون الموردين</b><strong>${currencyPills(data.suppliers.map((s) => ({ currency: s.currency, total: Math.max(0, balanceForSupplier(s.id, s.currency)) })))}</strong></div><div><span class="orange">${icon('wallet')}</span><b>المصروفات</b><strong>${currencyPills(expenses)}</strong></div></div></section></div><section class="m-card"><div class="m-card-head"><div><h3>ملخص سريع</h3><p>أرقام قابلة للتصدير والمشاركة</p></div></div><div class="m-summary-grid"><div><small>إجمالي المبيعات</small><b>${currencyPills(sales)}</b></div><div><small>إجمالي المشتريات</small><b>${currencyPills(purchases)}</b></div><div><small>منتجات منخفضة</small><b>${data.products.filter((p) => p.stock <= p.minStock).length}</b></div><div><small>العملاء النشطون</small><b>${data.customers.length}</b></div></div></section>`;
+  return retailReportsView();
 }
 function filesView() {
   const last = data.settings.lastBackup; return `${header('الملفات والنسخ الاحتياطية', 'احفظ بياناتك خارج التطبيق حتى لا تضيع عند الحذف أو فرمتة الهاتف.', `<button class="m-btn secondary" data-action="restore-backup">${icon('upload')} استرجاع نسخة</button><button class="m-btn primary" data-action="backup">${icon('download')} إنشاء نسخة الآن</button>`)}<div class="m-backup-banner"><span>${icon('shield')}</span><div><b>بياناتك محفوظة محلياً</b><p>يتم إنشاء تذكير تلقائي كل 24 ساعة. احفظ نسخة في التنزيلات أو Google Drive أو أرسلها لنفسك.</p></div><strong>${last ? `آخر نسخة ${date(last)}` : 'لم تنشئ نسخة بعد'}</strong></div><div class="m-file-grid"><section class="m-card"><div class="m-card-head"><div><h3>تصدير التقارير</h3><p>ملفات جاهزة للمشاركة والطباعة</p></div></div><div class="m-file-actions"><button data-action="print-report"><span class="green">${icon('file')}</span><b>تقرير المتجر PDF</b><small>المبيعات والمشتريات والأرصدة</small></button><button data-action="print-customers"><span class="orange">${icon('users')}</span><b>كشف العملاء PDF</b><small>قائمة الديون والتسديدات</small></button><button data-action="print-suppliers"><span class="purple">${icon('layers')}</span><b>كشف الموردين PDF</b><small>ديون المتجر للمحلات</small></button></div></section><section class="m-card"><div class="m-card-head"><div><h3>النسخ السابقة</h3><p>تخزين محلي للنسخ التي أنشأتها</p></div></div>${data.backups.length ? `<div class="m-backup-list">${data.backups.slice(0, 6).map((b) => `<div><span>${icon('archive')}</span><b>${date(b.date)}</b><small>${b.count} سجل</small><button class="m-icon-btn small" data-action="download-backup" data-id="${b.id}">${icon('download')}</button></div>`).join('')}</div>` : empty('archive', 'لا توجد نسخ سابقة', 'أنشئ نسخة احتياطية الآن.')}</section></div><input id="restore-file" type="file" accept="application/json" hidden>`;
@@ -187,12 +281,13 @@ function customerForm(item = {}) { return modal(item.id ? 'تعديل ملف ا�
 function supplierForm(item = {}) { return modal(item.id ? 'تعديل ملف المورد' : 'إضافة مورد أو محل', `<form id="supplier-form" data-id="${item.id || ''}" class="m-form-grid"><label>اسم المحل أو المورد<input name="name" required value="${esc(item.name || '')}" placeholder="مثال: محلات الجملة"></label><label>رقم الهاتف<input name="phone" value="${esc(item.phone || '')}"></label><label>عملة الحساب<select name="currency">${currencyOptions(item.currency || data.settings.currency)}</select></label><label class="full">ملاحظات<textarea name="note" placeholder="موعد السداد أو بيانات مهمة">${esc(item.note || '')}</textarea></label><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('check')} حفظ المورد</button></div></form>`); }
 function saleCartRows() {
   if (!saleCart.length) return '<div class="m-cart-empty">امسح باركود المنتج أو اختره لإضافته إلى الفاتورة.</div>';
-  return `<div class="m-cart-list">${saleCart.map((line) => `<div class="m-cart-row"><div class="m-cart-product"><b>${esc(line.name)}</b><small>${money(line.price, line.currency)} · المتوفر ${line.stock} ${esc(line.unit)}</small></div><div class="m-cart-qty"><button type="button" data-cart-action="decrease" data-id="${line.productId}" aria-label="تقليل">−</button><b>${line.qty}</b><button type="button" data-cart-action="increase" data-id="${line.productId}" aria-label="زيادة">+</button></div><strong>${money(line.qty * line.price, line.currency)}</strong><button type="button" class="m-cart-remove" data-cart-action="remove" data-id="${line.productId}" aria-label="حذف">×</button></div>`).join('')}</div>`;
+  return `<div class="m-cart-list">${saleCart.map((line) => `<div class="m-cart-row"><div class="m-cart-product"><b>${esc(line.name)}</b><small>${money(line.price, line.currency)} · المتوفر ${product(line.productId)?.stock ?? 0} ${esc(line.unit)}</small></div><div class="m-cart-qty"><button type="button" data-cart-action="decrease" data-id="${line.productId}" aria-label="تقليل">−</button><input data-cart-qty="${esc(line.productId)}" aria-label="كمية ${esc(line.name)}" type="number" min="${['كيلو', 'لتر'].includes(line.unit) ? '.001' : '1'}" step="${['كيلو', 'لتر'].includes(line.unit) ? '.001' : '1'}" value="${line.qty}"><button type="button" data-cart-action="increase" data-id="${line.productId}" aria-label="زيادة">+</button></div><strong>${money(core.round(line.qty * line.price), line.currency)}</strong><button type="button" class="m-cart-remove" data-cart-action="remove" data-id="${line.productId}" aria-label="حذف">×</button></div>`).join('')}</div>`;
 }
 function saleTotals() {
   if (!saleCart.length) return '';
-  const total = saleCart.reduce((sum, line) => sum + line.qty * line.price, 0);
-  return `<div class="m-cart-total"><span>إجمالي الفاتورة</span><b>${money(total, saleCart[0].currency)}</b></div>`;
+  const values = cartTotals();
+  const paid = Number(document.querySelector('#sale-form [name="paid"]')?.value || 0);
+  return `<div class="m-cart-total"><span>قبل الخصم ${money(values.subtotal, saleCart[0].currency)} · الخصم ${money(values.discount, saleCart[0].currency)}</span><b>${money(values.total, saleCart[0].currency)}</b></div><p class="m-form-hint">${values.invalid ? 'الخصم غير صالح؛ راجعه قبل الحفظ.' : paid > values.total ? `الباقي للعميل ${money(core.round(paid - values.total), saleCart[0].currency)}` : `المتبقي ${money(core.round(values.total - paid), saleCart[0].currency)}`}</p>`;
 }
 function refreshSaleCart() {
   const host = document.getElementById('sale-cart-lines');
@@ -205,14 +300,16 @@ function refreshSaleCart() {
   form.querySelector('[data-sale-currency]').value = currencyName[saleCart[0]?.currency || data.settings.currency];
   form.querySelector('.m-sale-cart-head span').textContent = `${saleCart.reduce((sum, line) => sum + line.qty, 0)} قطعة · ${saleCart.length} أصناف`;
   const paid = form.elements.paid;
-  if (!form.elements.customerId.value && paid.dataset.manual !== 'true') paid.value = saleCart.reduce((sum, line) => sum + line.qty * line.price, 0);
+  if (!form.elements.customerId.value && paid.dataset.manual !== 'true') paid.value = cartTotals().total;
+  if (totals) totals.innerHTML = saleTotals();
+  rememberSale();
 }
 function addSaleProduct(item, quantity = 1) {
   if (!item || item.active === false) { notify('اختر منتجاً محفوظاً ومتاحاً للبيع', 'warn'); return false; }
-  const qty = Number(quantity);
-  if (!Number.isFinite(qty) || qty <= 0) { notify('أدخل كمية أكبر من صفر', 'warn'); return false; }
+  let qty;
+  try { qty = core.quantity(quantity, item); } catch (error) { notify(error.message, 'warn'); return false; }
   const line = saleCart.find((entry) => entry.productId === item.id);
-  const nextQty = (line?.qty || 0) + qty;
+  const nextQty = core.round((line?.qty || 0) + qty, 3);
   if (nextQty > Number(item.stock || 0)) {
     notify(`المتوفر من ${item.name} هو ${item.stock} فقط`, 'warn');
     return false;
@@ -229,16 +326,18 @@ function addSaleProduct(item, quantity = 1) {
 }
 function saleForm() {
   const products = data.products.filter((p) => p.active);
-  const body = `<form id="sale-form" class="m-form-grid">
+  const body = `<form id="sale-form" data-operation="${esc(saleDraft.operationId || id('checkout'))}" class="m-form-grid">
     ${products.length ? `<div class="m-sale-add full"><label>إضافة منتج محفوظ<select name="productId">${selectOptions(products, 'اختر من بضائع المتجر')}</select></label><label>الكمية<input name="qty" type="number" min="1" value="1"></label><button type="button" class="m-btn secondary" data-action="add-sale-item">${icon('plus')} أضف للسلة</button><button type="button" class="m-btn scan-sale" data-action="open-camera">${icon('scan')} امسح باركود</button></div>` : `<div class="m-no-products full"><b>ما زالت قائمة البضائع فارغة</b><span>أضف اسم المنتج وباركوده مرة واحدة، وبعدها امسح باركوده في كل عملية بيع ليظهر تلقائياً في السلة.</span><button type="button" class="m-btn primary" data-action="create-first-product">${icon('plus')} إضافة أول منتج</button></div>`}
     <section class="m-sale-cart full"><div class="m-sale-cart-head"><b>سلة الفاتورة</b><span>${saleCart.length} منتجات</span></div><div id="sale-cart-lines">${saleCartRows()}</div><div id="sale-cart-total">${saleTotals()}</div></section>
     <label class="full">العميل<select name="customerId"><option value="">بيع نقدي — بدون ملف عميل</option>${data.customers.map((c) => `<option value="${c.id}">${esc(c.name)} · ${currencyName[c.currency]}</option>`).join('')}</select></label>
-    <label>المبلغ المدفوع<input name="paid" type="number" min="0" step="any" value="0"></label>
+    <label>المبلغ المستلم<input name="paid" type="number" min="0" step=".01" value="0"></label>
+    <label>خصم على الفاتورة<input name="discount" type="number" min="0" step=".01" value="0"></label>
+    <label>طريقة السداد<select name="method"><option value="cash">نقداً</option><option value="transfer">تحويل تم استلامه</option></select></label>
     <label>عملة الفاتورة<input data-sale-currency value="${currencyName[saleCart[0]?.currency || data.settings.currency]}" readonly></label>
     <label class="full">إدخال الباركود يدوياً<div class="m-input-action"><input name="saleBarcode" inputmode="numeric" placeholder="رقم الباركود ثم اضغط إضافة"><button type="button" data-action="add-sale-barcode" aria-label="إضافة الباركود">${icon('plus')}</button></div></label>
     <label class="full">ملاحظة<textarea name="note" placeholder="ملاحظة الفاتورة"></textarea></label>
     <div class="m-form-hint full">امسح عدة منتجات بالتتابع؛ كل منتج محفوظ يضاف تلقائياً، وتكرار المسح يزيد كميته في السلة.</div>
-    <div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit" ${saleCart.length ? '' : 'disabled'}>${icon('cart')} حفظ البيع</button></div>
+    <div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-retail="hold">تعليق الفاتورة</button><button type="button" class="m-btn ghost" data-retail="discard">تفريغ السلة</button><button class="m-btn primary" type="submit" ${saleCart.length ? '' : 'disabled'}>${icon('cart')} حفظ البيع</button></div>
   </form>`;
   return modal('بيع جديد', body, 'wide');
 }
@@ -248,6 +347,20 @@ function pinForm() { return modal('حماية التطبيق', `<form id="pin-fo
 
 function bindModal() {
   const host = document.getElementById('m-modal-root');
+  const productEditor = host.querySelector('#product-form');
+  if (productEditor?.dataset.id) {
+    const item = product(productEditor.dataset.id);
+    productEditor.elements.stock.readOnly = true;
+    productEditor.elements.stock.closest('label').insertAdjacentHTML('beforeend', '<small>لتغيير الكمية استخدم زر «جرد» أو فاتورة شراء.</small>');
+    if (data.sales.some((s) => s.items.some((line) => line.productId === item.id)) || data.purchases.some((s) => s.items.some((line) => line.productId === item.id))) {
+      productEditor.elements.currency.disabled = true; productEditor.elements.unit.disabled = true;
+      for (const name of ['currency', 'unit']) { const input = document.createElement('input'); input.type = 'hidden'; input.name = name; input.value = item[name]; productEditor.append(input); }
+    }
+  }
+  const payment = host.querySelector('#payment-form');
+  if (payment) { const label = document.createElement('label'); label.textContent = 'طريقة السداد'; label.innerHTML += '<select name="method"><option value="cash">نقداً</option><option value="transfer">تحويل مسجّل</option></select>'; payment.querySelector('.m-modal-actions').before(label); }
+  const quantityInput = host.querySelector('#sale-form [name="qty"]');
+  if (quantityInput) { quantityInput.min = '.001'; quantityInput.step = '.001'; }
   host.querySelectorAll('[data-action="close-modal"]').forEach((el) => el.addEventListener('click', (e) => { if (el.matches('.m-modal-back') && e.target !== el) return; closeModal(); }));
   host.querySelectorAll('[data-action="open-camera"]').forEach((el) => el.addEventListener('click', openCamera));
   host.querySelector('[data-action="add-sale-item"]')?.addEventListener('click', () => {
@@ -265,12 +378,12 @@ function bindModal() {
     if (!button) return;
     const lineIndex = saleCart.findIndex((entry) => entry.productId === button.dataset.id);
     if (lineIndex < 0) return;
-    if (button.dataset.cartAction === 'remove' || (button.dataset.cartAction === 'decrease' && saleCart[lineIndex].qty === 1)) saleCart.splice(lineIndex, 1);
+    if (button.dataset.cartAction === 'remove' || (button.dataset.cartAction === 'decrease' && saleCart[lineIndex].qty <= 1)) saleCart.splice(lineIndex, 1);
     else if (button.dataset.cartAction === 'increase') {
       const item = product(button.dataset.id);
-      if (item && saleCart[lineIndex].qty < item.stock) saleCart[lineIndex].qty++;
+      if (item && core.round(saleCart[lineIndex].qty + 1, 3) <= item.stock) saleCart[lineIndex].qty = core.round(saleCart[lineIndex].qty + 1, 3);
       else return notify(`المتوفر من ${saleCart[lineIndex].name} هو ${item?.stock || 0} فقط`, 'warn');
-    } else if (button.dataset.cartAction === 'decrease') saleCart[lineIndex].qty--;
+    } else if (button.dataset.cartAction === 'decrease') saleCart[lineIndex].qty = core.round(saleCart[lineIndex].qty - 1, 3);
     refreshSaleCart();
   };
   host.querySelector('[data-action="add-sale-barcode"]')?.addEventListener('click', () => {
@@ -281,7 +394,18 @@ function bindModal() {
   host.querySelector('[name="saleBarcode"]')?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') { event.preventDefault(); host.querySelector('[data-action="add-sale-barcode"]').click(); }
   });
-  host.querySelector('[name="paid"]')?.addEventListener('input', (event) => { event.target.dataset.manual = 'true'; });
+  host.querySelector('#sale-form')?.addEventListener('input', (event) => {
+    if (event.target.name === 'paid') event.target.dataset.manual = 'true';
+    if (['paid', 'discount'].includes(event.target.name)) refreshSaleCart(); else rememberSale();
+  });
+  host.querySelector('#sale-form')?.addEventListener('change', (event) => {
+    const key = event.target.dataset.cartQty;
+    if (key) {
+      const line = saleCart.find((entry) => entry.productId === key), item = product(key);
+      try { const qty = core.quantity(event.target.value, item); if (qty > item.stock) throw new Error('الكمية تتجاوز المخزون'); line.qty = qty; } catch (error) { notify(error.message, 'warn'); }
+      refreshSaleCart();
+    } else rememberSale();
+  });
   host.querySelector('#sale-form [name="customerId"]')?.addEventListener('change', () => {
     const form = host.querySelector('#sale-form');
     delete form.elements.paid.dataset.manual;
@@ -289,6 +413,13 @@ function bindModal() {
     refreshSaleCart();
   });
   host.querySelectorAll('form').forEach((form) => form.addEventListener('submit', handleSubmit));
+  const returns = host.querySelector('#return-form');
+  returns?.addEventListener('input', () => {
+    const values = Object.fromEntries(new FormData(returns));
+    const quantities = Object.fromEntries(Object.entries(values).filter(([key]) => key.startsWith('return-')).map(([key, value]) => [key.slice(7), value]));
+    try { const { record } = core.returnSale(data, returns.dataset.sale, quantities, values.reason, { id: returns.dataset.operation, createdAt: now() }); document.getElementById('return-preview').textContent = `قيمة المرتجع ${money(record.total, record.currency)} · تخفيض الدين ${money(record.debtReduction, record.currency)} · أعد للعميل ${money(record.refund, record.currency)}`; }
+    catch (error) { document.getElementById('return-preview').textContent = error.message; }
+  });
 }
 function openModal(html) { document.getElementById('m-modal-root').innerHTML = html; bindModal(); }
 function stopCamera() {
@@ -298,7 +429,10 @@ function stopCamera() {
 }
 function rememberSale() {
   const form = document.getElementById('sale-form');
-  if (form) saleDraft = { ...Object.fromEntries(new FormData(form)), paidManual: form.elements.paid.dataset.manual === 'true' };
+  if (!form) return;
+  saleDraft = { ...Object.fromEntries(new FormData(form)), paidManual: form.elements.paid.dataset.manual === 'true', operationId: form.dataset.operation };
+  data.checkoutDraft = saleCart.length ? { cart: clone(saleCart), fields: clone(saleDraft) } : null;
+  try { save(); } catch (error) { toast(error.message, 'err'); }
 }
 function resumeSale() {
   openModal(saleForm());
@@ -308,6 +442,7 @@ function resumeSale() {
   refreshSaleCart();
 }
 function closeModal() {
+  rememberSale();
   stopCamera();
   document.getElementById('m-modal-root').innerHTML = '';
   if (pendingSaleScan) { pendingSaleScan = false; resumeSale(); }
@@ -370,18 +505,47 @@ function handleBarcode(rawCode) {
   notify('هذا الباركود غير محفوظ. أضف بيانات المنتج مرة واحدة.', 'warn');
   cameraReturn = null;
 }
-function printDocument(title, body) { const old = document.querySelector('.m-print-sheet'); old?.remove(); const sheet = document.createElement('div'); sheet.className = 'm-print-sheet'; sheet.innerHTML = `<div class="print-head"><h1>${esc(data.settings.storeName)}</h1><p>${esc(title)} · ${date(now())}</p></div>${body}<div class="print-foot">تم إنشاء هذا الكشف من تطبيق مِيزان</div>`; document.body.appendChild(sheet); if (window.AndroidBridge?.printDocument) window.AndroidBridge.printDocument(title); else window.print(); setTimeout(() => sheet.remove(), 500); }
+function printDocument(title, body) {
+  document.querySelector('.m-print-sheet')?.remove();
+  const sheet = document.createElement('div'); sheet.className = 'm-print-sheet';
+  sheet.innerHTML = `<div class="print-head"><h1>${esc(data.settings.storeName)}</h1><p>${esc(title)} · ${date(now())}</p></div>${body}<div class="print-foot">تم إنشاء هذا الكشف من تطبيق مِيزان</div>`;
+  document.body.appendChild(sheet);
+  const clean = () => sheet.remove();
+  if (window.AndroidBridge?.printDocument) { window.onMizanPrintFinished = clean; requestAnimationFrame(() => window.AndroidBridge.printDocument(title)); }
+  else { window.addEventListener('afterprint', clean, { once: true }); window.print(); }
+}
 function printCustomer(idValue) { const c = customer(idValue); const rows = data.sales.filter((s) => s.customerId === idValue).map((s) => `<tr><td>${date(s.createdAt)}</td><td>فاتورة ${esc(s.code)}</td><td>${money(s.total, s.currency)}</td><td>${money(s.paid, s.currency)}</td><td>${money(Math.max(0, s.total - s.paid), s.currency)}</td></tr>`).join(''); printDocument(`كشف حساب العميل: ${c.name}`, `<h2>${esc(c.name)}</h2><p>رقم الهاتف: ${esc(c.phone || '—')} · العملة: ${currencyName[c.currency]}</p><table><thead><tr><th>التاريخ</th><th>البيان</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th></tr></thead><tbody>${rows || '<tr><td colspan="5">لا توجد حركة</td></tr>'}</tbody></table><h3>الرصيد الحالي: ${money(Math.max(0, balanceForCustomer(idValue, c.currency)), c.currency)}</h3>`); }
 function printSupplier(idValue) { const s = supplier(idValue); const rows = data.purchases.filter((p) => p.supplierId === idValue).map((p) => `<tr><td>${date(p.createdAt)}</td><td>فاتورة ${esc(p.code)}</td><td>${money(p.total, p.currency)}</td><td>${money(p.paid, p.currency)}</td><td>${money(Math.max(0, p.total - p.paid), p.currency)}</td></tr>`).join(''); printDocument(`كشف حساب المورد: ${s.name}`, `<h2>${esc(s.name)}</h2><p>رقم الهاتف: ${esc(s.phone || '—')} · العملة: ${currencyName[s.currency]}</p><table><thead><tr><th>التاريخ</th><th>البيان</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th></tr></thead><tbody>${rows || '<tr><td colspan="5">لا توجد حركة</td></tr>'}</tbody></table><h3>المستحق للمورد: ${money(Math.max(0, balanceForSupplier(idValue, s.currency)), s.currency)}</h3>`); }
 function printReport() { printDocument('تقرير المتجر', `<h2>ملخص الحركة</h2><p>المبيعات: ${currencyPills(data.sales)} · المشتريات: ${currencyPills(data.purchases)}</p><h3>ديون العملاء</h3><ul>${data.customers.map((c) => `<li>${esc(c.name)}: ${money(Math.max(0, balanceForCustomer(c.id, c.currency)), c.currency)}</li>`).join('')}</ul><h3>ديون الموردين</h3><ul>${data.suppliers.map((s) => `<li>${esc(s.name)}: ${money(Math.max(0, balanceForSupplier(s.id, s.currency)), s.currency)}</li>`).join('')}</ul>`); }
-function backup(download = true) { const snapshot = { version: 1, app: 'mizan', date: now(), data: { ...data, backups: [] } }; const record = { id: id('backup'), date: snapshot.date, count: data.products.length + data.customers.length + data.suppliers.length + data.sales.length + data.purchases.length, snapshot }; data.backups.unshift(record); data.settings.lastBackup = snapshot.date; save(); if (download) { const text = JSON.stringify(snapshot, null, 2); if (window.AndroidBridge?.saveTextFile) window.AndroidBridge.saveTextFile(`mizan-backup-${snapshot.date.slice(0, 10)}.json`, text, 'application/json'); else { const blob = new Blob([text], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `mizan-backup-${snapshot.date.slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(a.href); } } notify('تم إنشاء النسخة الاحتياطية بنجاح', 'ok'); render(); }
-function maybeBackup() { if (!data.settings.lastBackup || Date.now() - new Date(data.settings.lastBackup).getTime() > 86400000) { data.settings.lastBackup = now(); data.backups.unshift({ id: id('backup'), date: data.settings.lastBackup, count: data.products.length + data.customers.length + data.suppliers.length, snapshot: { version: 1, data: { ...data, backups: [] } } }); save(); } }
+function snapshotRecord() {
+  const snapshot = { version: 2, app: 'mizan', date: now(), data: clone({ ...data, backups: [] }) };
+  return { id: id('backup'), date: snapshot.date, count: data.products.length + data.customers.length + data.suppliers.length + data.sales.length + data.purchases.length, snapshot };
+}
+function downloadBackup(record) {
+  const text = JSON.stringify(record.snapshot, null, 2), filename = `mizan-backup-${record.date.slice(0, 10)}.json`;
+  if (window.AndroidBridge?.saveTextFile) window.AndroidBridge.saveTextFile(filename, text, 'application/json');
+  else { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
+}
+function backup(download = true) {
+  rememberSale();
+  const record = snapshotRecord(), next = clone(data);
+  next.backups = [record, ...next.backups].slice(0, 3); next.settings.lastBackup = record.date;
+  try { commit(next); if (download) downloadBackup(record); notify('أُنشئت نسخة محلية. أكمل حفظ الملف خارج التطبيق لحمايتها من حذف التطبيق.'); render(); }
+  catch (error) { notify(error.message, 'err'); }
+}
+function maybeBackup() {
+  if (!data.settings.lastBackup || Date.now() - new Date(data.settings.lastBackup).getTime() > 86400000) {
+    const record = snapshotRecord(), next = clone(data);
+    next.backups = [record, ...next.backups].slice(0, 3); next.settings.lastBackup = record.date; commit(next);
+  }
+}
 function lockScreen() { if (!data.settings.pin) { openModal(pinForm()); return; } stopCamera(); locked = true; render(); }
 function renderLock() { document.getElementById('app').innerHTML = `<div class="m-lock-screen"><div class="m-lock-card"><span class="m-brand-mark">م</span><h1>${esc(data.settings.storeName)}</h1><p>التطبيق مقفل لحماية بيانات متجرك</p><form id="unlock-form"><input name="pin" inputmode="numeric" type="password" placeholder="أدخل الرمز السري" autofocus required><button class="m-btn primary" type="submit">${icon('lock')} فتح التطبيق</button></form><button class="m-biometric" data-action="biometric">${icon('fingerprint')} فتح ببصمة الهاتف</button><small>بياناتك محفوظة محلياً داخل هذا الجهاز</small></div></div>`; }
 
-function render() { applyTheme(); if (locked) { renderLock(); return; } const views = { dashboard, products: productsView, customers: customersView, suppliers: suppliersView, sales: salesView, reports: reportsView, files: filesView, settings: settingsView }; document.getElementById('app').innerHTML = layout((views[view] || dashboard)()); bind(); }
+function render() { applyTheme(); if (locked) { renderLock(); return; } const views = { dashboard, products: productsView, customers: customersView, suppliers: suppliersView, sales: salesView, reports: retailReportsView, files: filesView, settings: settingsView }; document.getElementById('app').innerHTML = layout((views[view] || dashboard)()); bind(); }
 function bind() {
   const root = document.querySelector('.mizan-app');
+  bindRetail(root);
   root.querySelectorAll('[data-action="navigate"]').forEach((el) => el.addEventListener('click', () => { view = el.dataset.view; search = ''; selected = { customer: null, supplier: null }; root.classList.remove('menu-open'); render(); }));
   root.querySelectorAll('[data-action="toggle-menu"]').forEach((el) => el.addEventListener('click', () => root.classList.toggle('menu-open')));
   root.querySelectorAll('[data-action="open-product"]').forEach((el) => el.addEventListener('click', () => openModal(productForm())));
@@ -390,7 +554,7 @@ function bind() {
   root.querySelectorAll('[data-action="edit-customer"]').forEach((el) => el.addEventListener('click', () => openModal(customerForm(customer(el.dataset.id)))));
   root.querySelectorAll('[data-action="open-supplier"]').forEach((el) => el.addEventListener('click', () => openModal(supplierForm())));
   root.querySelectorAll('[data-action="edit-supplier"]').forEach((el) => el.addEventListener('click', () => openModal(supplierForm(supplier(el.dataset.id)))));
-  root.querySelectorAll('[data-action="open-sale"]').forEach((el) => el.addEventListener('click', () => { saleCart = []; saleDraft = {}; pendingSaleScan = false; openModal(saleForm()); }));
+  root.querySelectorAll('[data-action="open-sale"]').forEach((el) => el.addEventListener('click', () => { pendingSaleScan = false; resumeSale(); }));
   root.querySelectorAll('[data-action="open-purchase"]').forEach((el) => el.addEventListener('click', () => openModal(purchaseForm(el.dataset.product || '', el.dataset.supplier || ''))));
   root.querySelectorAll('[data-action="open-payment"]').forEach((el) => el.addEventListener('click', () => openModal(paymentForm(el.dataset.type, el.dataset.id))));
   root.querySelectorAll('[data-action="open-camera"]').forEach((el) => el.addEventListener('click', openCamera));
@@ -437,6 +601,7 @@ function bind() {
 }
 async function handleSubmit(e) {
   e.preventDefault(); const form = e.currentTarget; const fd = new FormData(form);
+  if (form.dataset.completed === 'true') return;
   if (form.id === 'purchase-form') {
     const p = product(fd.get('productId')); const s = supplier(fd.get('supplierId'));
     if (p && s && p.currency !== s.currency) return notify('اختر مورداً بنفس عملة المنتج حتى لا يتغير سعره إلى عملة أخرى', 'warn');
@@ -451,6 +616,24 @@ async function handleSubmit(e) {
   }
   const previous = clone(data);
   try {
+   if (form.id === 'return-form') {
+    const quantities = Object.fromEntries([...fd].filter(([key]) => key.startsWith('return-')).map(([key, value]) => [key.slice(7), value]));
+    const result = core.returnSale(data, form.dataset.sale, quantities, fd.get('reason'), { id: form.dataset.operation, createdAt: now() });
+    commit(result.state); form.dataset.completed = 'true'; closeModal(); render(); openModal(invoiceView(result.record.saleId));
+    notify(`سُجل المرتجع. المبلغ المعاد للعميل ${money(result.record.refund, result.record.currency)}`); return;
+   }
+   if (form.id === 'stock-count-form') {
+    const result = core.stockCount(data, form.dataset.id, fd.get('actual'), fd.get('reason'), { id: form.dataset.operation, createdAt: now() });
+    commit(result.state); form.dataset.completed = 'true'; closeModal(); render(); notify('تم حفظ الجرد وحركة المخزون'); return;
+   }
+   if (form.id === 'expense-form') {
+    const name = String(fd.get('name') || '').trim(); if (!name) throw new Error('اكتب بيان المصروف');
+    const total = core.number(fd.get('amount'), 'المصروف', { min: .01 });
+    const next = clone(data); const record = { id: form.dataset.operation, name, total, currency: fd.get('currency'), method: fd.get('method'), createdAt: now() };
+    if (!CURRENCIES[record.currency] || !['cash', 'transfer'].includes(record.method)) throw new Error('تحقق من العملة وطريقة السداد');
+    next.expenses.unshift(record); next.logs.unshift({ id: record.id, action: 'مصروف', detail: name, createdAt: record.createdAt });
+    commit(next); form.dataset.completed = 'true'; closeModal(); render(); notify('تم تسجيل المصروف'); return;
+   }
    if (form.id === 'product-form') {
     const item = data.products.find((x) => x.id === form.dataset.id);
     const barcode = String(fd.get('barcode') || '').trim();
@@ -459,7 +642,16 @@ async function handleSubmit(e) {
     const record = { id: item?.id || id('product'), name: String(fd.get('name')).trim(), barcode, category: String(fd.get('category') || '').trim(), unit: fd.get('unit'), cost: Number(fd.get('cost')), price: Number(fd.get('price')), currency: fd.get('currency'), stock: Number(fd.get('stock')), minStock: Number(fd.get('minStock') || 0), supplierId: fd.get('supplierId') || '', active: true, createdAt: item?.createdAt || now() };
     if (!record.name) return;
     if (![record.cost, record.price, record.stock, record.minStock].every((value) => Number.isFinite(value) && value >= 0)) return notify('الأسعار والكميات يجب أن تكون أرقاماً صحيحة غير سالبة', 'warn');
-    if (item) Object.assign(item, record); else data.products.unshift(record);
+    if (!CURRENCIES[record.currency]) throw new Error('اختر عملة صالحة');
+    core.number(record.price, 'سعر البيع'); core.number(record.cost, 'سعر الشراء');
+    if (item && record.stock !== item.stock) throw new Error('استخدم جرد المخزون لتغيير الكمية مع تسجيل السبب');
+    const hasHistory = item && (data.sales.some((s) => s.items.some((line) => line.productId === item.id)) || data.purchases.some((s) => s.items.some((line) => line.productId === item.id)));
+    if (hasHistory && (item.currency !== record.currency || item.unit !== record.unit)) throw new Error('وحدة وعملة المنتج مرتبطة بفواتير سابقة؛ سجل منتجاً منفصلاً بالوحدة أو العملة الجديدة');
+    if (record.stock) core.quantity(record.stock, record);
+    if (item) Object.assign(item, record); else {
+      data.products.unshift(record);
+      data.stockMoves.unshift({ id: id('move'), productId: record.id, name: record.name, delta: record.stock, after: record.stock, reason: 'مخزون افتتاحي', ref: 'إضافة المنتج', createdAt: now() });
+    }
     log(item ? 'تعديل منتج' : 'إضافة منتج', record.name); save();
     const returnToSale = pendingSaleScan;
     pendingSaleScan = false;
@@ -467,26 +659,29 @@ async function handleSubmit(e) {
     if (returnToSale) { render(); resumeSale(); addSaleProduct(record); }
     else { notify(item ? 'تم تحديث المنتج' : 'تمت إضافة المنتج'); render(); }
    }
-  if (form.id === 'customer-form') { const item = data.customers.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('customer'), name: String(fd.get('name')).trim(), phone: String(fd.get('phone') || '').trim(), currency: fd.get('currency'), note: String(fd.get('note') || '').trim(), createdAt: item?.createdAt || now() }; if (item) Object.assign(item, record); else data.customers.unshift(record); log(item ? 'تعديل عميل' : 'إضافة عميل', record.name); save(); closeModal(); notify(item ? 'تم تحديث ملف العميل' : 'تمت إضافة العميل'); render(); }
-  if (form.id === 'supplier-form') { const item = data.suppliers.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('supplier'), name: String(fd.get('name')).trim(), phone: String(fd.get('phone') || '').trim(), currency: fd.get('currency'), note: String(fd.get('note') || '').trim(), createdAt: item?.createdAt || now() }; if (item) Object.assign(item, record); else data.suppliers.unshift(record); log(item ? 'تعديل مورد' : 'إضافة مورد', record.name); save(); closeModal(); notify(item ? 'تم تحديث ملف المورد' : 'تمت إضافة المورد'); render(); }
+  if (form.id === 'customer-form') { const item = data.customers.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('customer'), name: String(fd.get('name')).trim(), phone: String(fd.get('phone') || '').trim(), currency: fd.get('currency'), note: String(fd.get('note') || '').trim(), createdAt: item?.createdAt || now() }; if (!record.name || !CURRENCIES[record.currency]) throw new Error('تحقق من اسم العميل وعملة الحساب'); if (item && item.currency !== record.currency && (data.sales.some((s) => s.customerId === item.id) || data.payments.some((p) => p.type === 'customer' && p.accountId === item.id))) throw new Error('عملة الحساب مرتبطة بحركة سابقة؛ أضف حساباً منفصلاً للعملة الأخرى'); if (item) Object.assign(item, record); else data.customers.unshift(record); log(item ? 'تعديل عميل' : 'إضافة عميل', record.name); save(); closeModal(); notify(item ? 'تم تحديث ملف العميل' : 'تمت إضافة العميل'); render(); }
+  if (form.id === 'supplier-form') { const item = data.suppliers.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('supplier'), name: String(fd.get('name')).trim(), phone: String(fd.get('phone') || '').trim(), currency: fd.get('currency'), note: String(fd.get('note') || '').trim(), createdAt: item?.createdAt || now() }; if (!record.name || !CURRENCIES[record.currency]) throw new Error('تحقق من اسم المورد وعملة الحساب'); if (item && item.currency !== record.currency && (data.purchases.some((s) => s.supplierId === item.id) || data.payments.some((p) => p.type === 'supplier' && p.accountId === item.id))) throw new Error('عملة المورد مرتبطة بحركة سابقة؛ أضف حساباً منفصلاً للعملة الأخرى'); if (item) Object.assign(item, record); else data.suppliers.unshift(record); log(item ? 'تعديل مورد' : 'إضافة مورد', record.name); save(); closeModal(); notify(item ? 'تم تحديث ملف المورد' : 'تمت إضافة المورد'); render(); }
    if (form.id === 'sale-form') {
-    if (!saleCart.length) return notify('أضف منتجاً واحداً على الأقل إلى السلة', 'warn');
-    const lines = saleCart.map((line) => ({ ...line, item: product(line.productId) }));
-    const unavailable = lines.find(({ item, qty, price }) => !item || item.active === false || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price < 0 || qty > item.stock);
-    if (unavailable) return notify(`الكمية المطلوبة من ${unavailable.name} أكبر من المخزون`, 'err');
-    const currency = lines[0].currency;
-    if (lines.some((line) => line.currency !== currency)) return notify('الفاتورة الواحدة لا تجمع بين عملتين', 'err');
-    const selectedCustomer = customer(fd.get('customerId'));
-    if (selectedCustomer && selectedCustomer.currency !== currency) return notify('عملة العميل تختلف عن عملة الفاتورة. اختر حساباً بنفس العملة.', 'warn');
-    const total = lines.reduce((sum, line) => sum + line.qty * line.price, 0);
-    const paid = Number(fd.get('paid'));
-    if (!Number.isFinite(paid) || paid < 0) return notify('أدخل مبلغاً مدفوعاً صحيحاً', 'warn');
-    if (!selectedCustomer && paid < total) return notify('اختر عميلاً لتسجيل المبلغ المتبقي كدين، أو أدخل كامل المبلغ للبيع النقدي.', 'warn');
-    const sale = { id: id('sale'), code: `INV-${String(data.sales.length + 1001).padStart(4, '0')}`, customerId: fd.get('customerId') || '', items: lines.map(({ item, productId, name, qty, price, currency: itemCurrency }) => { item.stock -= qty; return { productId, name, qty, price, currency: itemCurrency }; }), total, paid: Math.min(total, paid), currency, createdAt: now(), note: String(fd.get('note') || '') };
-    data.sales.unshift(sale); log('تسجيل بيع', `${sale.code} — ${sale.items.length} أصناف`); save(); closeModal(); saleCart = []; notify(`تم حفظ الفاتورة ${sale.code}`); render();
+    const result = core.checkout(data, saleCart, { ...Object.fromEntries(fd), operationId: form.dataset.operation }, transactionMeta('sale'));
+    commit(result.state);
+    form.dataset.completed = 'true';
+    saleCart = []; saleDraft = {}; form.remove(); closeModal();
+    view = 'sales'; search = ''; render(); openModal(invoiceView(result.record.id));
+    notify(`حُفظت الفاتورة ${result.record.code}`);
    }
-  if (form.id === 'purchase-form') { const p = product(fd.get('productId')); const s = supplier(fd.get('supplierId')); const qty = Number(fd.get('qty')); const price = Number(fd.get('price')); if (!p || !s) return notify('اختر المنتج والمورد', 'err'); const oldStock = Number(p.stock || 0); const oldCost = Number(p.cost || 0); const purchase = { id: id('purchase'), code: String(fd.get('code') || `PUR-${String(data.purchases.length + 2001).padStart(4, '0')}`), supplierId: s.id, items: [{ productId: p.id, name: p.name, qty, price, currency: s.currency }], total: qty * price, paid: Math.min(qty * price, Number(fd.get('paid') || 0)), currency: s.currency, createdAt: now(), note: String(fd.get('note') || '') }; p.stock += qty; p.cost = oldStock > 0 && p.currency === s.currency ? ((oldStock * oldCost) + (qty * price)) / (oldStock + qty) : price; p.currency = s.currency; data.purchases.unshift(purchase); log('إضافة فاتورة شراء', `${purchase.code} — تكلفة جديدة ${money(p.cost, p.currency)}`); save(); closeModal(); notify('تم حفظ الفاتورة وتحديث المخزون'); render(); }
-  if (form.id === 'payment-form') { const amount = Number(fd.get('amount')); if (!amount) return notify('أدخل مبلغاً صحيحاً', 'err'); data.payments.unshift({ id: id('payment'), type: form.dataset.type, accountId: form.dataset.account, amount, currency: fd.get('currency'), note: String(fd.get('note') || ''), createdAt: now() }); log('تسجيل دفعة', money(amount, fd.get('currency'))); save(); closeModal(); notify('تم تسجيل الدفعة بنجاح'); render(); }
+  if (form.id === 'purchase-form') {
+    const p = product(fd.get('productId')), s = supplier(fd.get('supplierId'));
+    if (!p || !s) throw new Error('اختر المنتج والمورد');
+    const qty = core.quantity(fd.get('qty'), p), price = core.number(fd.get('price'), 'سعر الشراء');
+    const paid = core.number(fd.get('paid') || 0, 'المدفوع'), total = core.round(qty * price);
+    if (paid > total) throw new Error('المدفوع أكبر من فاتورة الشراء');
+    const oldStock = p.stock, oldCost = p.cost;
+    const purchase = { id: id('purchase'), code: String(fd.get('code') || `PUR-${String(data.purchases.length + 2001).padStart(4, '0')}`), supplierId: s.id, items: [{ productId: p.id, name: p.name, qty, price, currency: p.currency }], total, paid, currency: p.currency, method: 'cash', createdAt: now(), note: String(fd.get('note') || '') };
+    p.stock = core.round(oldStock + qty, 3); p.cost = core.round(oldStock > 0 ? (oldStock * oldCost + qty * price) / p.stock : price, 6);
+    data.purchases.unshift(purchase); data.stockMoves.unshift({ id: id('move'), productId: p.id, name: p.name, delta: qty, after: p.stock, reason: 'شراء', ref: purchase.code, createdAt: purchase.createdAt });
+    log('إضافة فاتورة شراء', purchase.code); save(); form.dataset.completed = 'true'; closeModal(); notify('تم حفظ فاتورة الشراء وتحديث المخزون'); render();
+  }
+  if (form.id === 'payment-form') { const amount = core.number(fd.get('amount'), 'مبلغ الدفعة', { min: .01 }); const balance = core.accountBalance(data, form.dataset.type, form.dataset.account, fd.get('currency')); if (amount > balance) throw new Error('الدفعة تتجاوز الرصيد المستحق. سجّل مبلغاً يطابق الدين أو يقل عنه.'); data.payments.unshift({ id: id('payment'), type: form.dataset.type, accountId: form.dataset.account, amount, currency: fd.get('currency'), method: fd.get('method') || 'cash', note: String(fd.get('note') || ''), createdAt: now() }); log('تسجيل دفعة', money(amount, fd.get('currency'))); save(); form.dataset.completed = 'true'; closeModal(); notify('تم تسجيل الدفعة بنجاح'); render(); }
   if (form.id === 'pin-form') { data.settings.pin = String(fd.get('pin')); data.settings.lock = true; save(); closeModal(); notify('تم تفعيل قفل التطبيق'); render(); }
   if (form.id === 'unlock-form') { if (String(fd.get('pin')) !== data.settings.pin) return notify('الرمز غير صحيح', 'err'); locked = false; render(); }
   } catch (error) { data = previous; notify(error.message || 'تعذر حفظ العملية. حاول مرة أخرى.', 'err'); }
@@ -503,9 +698,22 @@ function restoreFile(e) {
         if (imported[key] !== undefined && !Array.isArray(imported[key])) throw new Error('الملف ليس نسخة مِيزان صالحة');
       }
       if (imported.products.some((p) => !p.id || !p.name || ![p.price, p.cost, p.stock].every((value) => Number.isFinite(Number(value)) && Number(value) >= 0))) throw new Error('توجد بيانات منتجات غير صالحة في هذه النسخة');
-      data = { ...clone(seed), ...imported, settings: { ...seed.settings, ...(imported.settings || {}) }, backups: previous.backups };
+      if (imported.products.some((p) => !/^[\w-]{1,100}$/.test(p.id))) throw new Error('معرف منتج غير صالح في النسخة');
+      const ids = imported.products.map((p) => p.id);
+      if (new Set(ids).size !== ids.length) throw new Error('معرفات منتجات مكررة في النسخة');
+      const barcodes = imported.products.map((p) => String(p.barcode || '').trim()).filter(Boolean);
+      if (new Set(barcodes).size !== barcodes.length) throw new Error('باركود مكرر في النسخة');
+      for (const key of ['customers', 'suppliers', 'sales', 'purchases', 'payments', 'returns', 'heldSales']) {
+        if ((imported[key] || []).some((r) => !r || !/^[\w-]{1,100}$/.test(r.id))) throw new Error('سجلات غير صالحة في النسخة');
+      }
+      for (const key of ['sales', 'purchases']) {
+        if ((imported[key] || []).some((r) => !Array.isArray(r.items) || !CURRENCIES[r.currency] || !Number.isFinite(Number(r.total)) || !Number.isFinite(Number(r.paid)) || Number(r.paid) < 0 || Number(r.total) < Number(r.paid) || !Number.isFinite(Date.parse(r.createdAt)))) throw new Error('فواتير غير صالحة في النسخة');
+      }
+      if (!window.confirm(`استبدال بيانات المتجر بهذه النسخة (${imported.products.length} منتج)؟ ستُحفظ نسخة محلية من بياناتك الحالية قبل الاستبدال.`)) return;
+      const recovery = snapshotRecord();
+      data = { ...clone(seed), ...imported, settings: { ...seed.settings, ...(imported.settings || {}) }, backups: [recovery, ...previous.backups].slice(0, 3) };
       data.products = data.products.map((p) => ({ ...p, barcode: String(p.barcode || '').trim(), active: p.active !== false, stock: Number(p.stock), price: Number(p.price), cost: Number(p.cost), minStock: Number(p.minStock || 0), currency: p.currency || data.settings.currency }));
-      save(); saleCart = []; saleDraft = {}; notify('تم استرجاع النسخة الاحتياطية', 'ok'); render();
+      save(); saleCart = clone(data.checkoutDraft?.cart || []); saleDraft = clone(data.checkoutDraft?.fields || {}); notify('تم استرجاع النسخة الاحتياطية', 'ok'); render();
     } catch (error) { data = previous; notify(error.message || 'الملف ليس نسخة مِيزان صالحة', 'err'); }
   };
   reader.onerror = () => notify('تعذر قراءة ملف النسخة الاحتياطية', 'err');
@@ -519,6 +727,7 @@ export function mountStoreApp(root) {
   try { maybeBackup(); } catch (error) { toast(error.message, 'err'); }
   render();
   window.onMizanBarcode = (code) => { if (!locked && cameraReturn) handleBarcode(code); };
+  window.onMizanPause = () => { rememberSale(); if (data.settings.lock && data.settings.pin) { closePicker(); stopCamera(); locked = true; render(); } };
   window.onMizanBack = () => {
     if (document.querySelector('.m-picker-back')) { closePicker(); return true; }
     const modalRoot = document.getElementById('m-modal-root');
