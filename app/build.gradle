@@ -1,0 +1,6 @@
+plugins { id 'com.android.application' }
+
+android { namespace 'com.mizan.store'; compileSdk 30; buildToolsVersion '30.0.3'
+    defaultConfig { applicationId 'com.mizan.store'; minSdk 23; targetSdk 30; versionCode 1; versionName '1.0.0' }
+    buildTypes { release { minifyEnabled false; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro' } }
+}
