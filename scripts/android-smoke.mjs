@@ -21,8 +21,10 @@ const socket = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
 let sequence = 0;
 const pending = new Map();
+const diagnostics = [];
 socket.addEventListener('message', ({ data }) => {
   const message = JSON.parse(data);
+  if (['Runtime.exceptionThrown', 'Runtime.consoleAPICalled', 'Log.entryAdded'].includes(message.method)) diagnostics.push(message);
   if (message.id && pending.has(message.id)) {
     const { resolve, reject, timeout } = pending.get(message.id); pending.delete(message.id); clearTimeout(timeout);
     if (message.error) reject(new Error(JSON.stringify(message.error))); else resolve(message.result);
@@ -42,6 +44,7 @@ const evaluate = async (expression) => {
 const check = async (expression, label) => { assert.equal(await evaluate(expression), true, label); console.log(`PASS ${label}`); };
 const screenshot = async (name) => { const result = await send('Page.captureScreenshot', { format: 'png' }); await writeFile(`verification/${name}.png`, Buffer.from(result.data, 'base64')); };
 try {
+  await send('Runtime.enable'); await send('Page.enable'); await send('Log.enable');
   await evaluate(`new Promise((resolve, reject) => { let n=0; const timer=setInterval(()=>{ if(document.querySelector('[data-action="open-product"]')){clearInterval(timer);resolve(true)} else if(++n>60){clearInterval(timer);reject(new Error('App did not render'))}},200) })`);
   await evaluate(`window.__smoke = { click(s){const el=document.querySelector(s);if(!el)throw new Error('Missing '+s);el.click()}, fill(s,v){const el=document.querySelector(s);if(!el)throw new Error('Missing '+s);el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}))}, state(){return JSON.parse(AndroidBridge.loadStore())} }; true`);
   await check(`typeof AndroidBridge.saveStore === 'function'`, 'native storage bridge exists');
@@ -65,4 +68,9 @@ try {
   await pause(1500);
   await check(`document.documentElement.dataset.theme==='dark'&&JSON.parse(AndroidBridge.loadStore()).sales.length===1`, 'reload preserves dark mode and invoice');
   await writeFile('verification/result.json', JSON.stringify({ platform: 'Android 11 / API 30 emulator', result: 'passed', limitations: ['Physical camera decoding, printer hardware and biometric sensor require device testing.'] }, null, 2));
+} catch (error) {
+  try { await screenshot('android-failure'); diagnostics.push({ page: await evaluate('({url:location.href,body:document.body.innerText,scripts:[...document.scripts].map(s=>s.src),agent:navigator.userAgent})') }); } catch { /* preserve original error */ }
+  await writeFile('verification/failure.json', JSON.stringify({ error: error.stack, diagnostics }, null, 2));
+  console.error(JSON.stringify(diagnostics, null, 2));
+  throw error;
 } finally { socket.close(); }

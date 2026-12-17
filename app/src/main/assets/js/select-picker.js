@@ -13,7 +13,7 @@ export function installSelectPicker() {
     const list = picker.querySelector('.m-picker-options');
     const search = picker.querySelector('input');
     const draw = () => {
-      list.replaceChildren();
+      list.innerHTML = '';
       const options = [...select.options].filter((option) => !option.hidden && option.textContent.toLowerCase().includes(search.value.toLowerCase()));
       for (const option of options) {
         const button = document.createElement('button');

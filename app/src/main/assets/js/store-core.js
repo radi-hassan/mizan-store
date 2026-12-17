@@ -26,7 +26,7 @@ export function accountBalance(state, type, accountId, currency) {
   return round(due - payments - credits);
 }
 function movement(state, item, delta, reason, ref, meta) {
-  state.stockMoves ||= [];
+  state.stockMoves = state.stockMoves || [];
   state.stockMoves.unshift({ id: `${meta.id}-${state.stockMoves.length}`, productId: item.id, name: item.name, delta: round(delta, 3), after: item.stock, reason, ref, createdAt: meta.createdAt });
 }
 export function checkout(state, cart, info, meta) {
@@ -68,7 +68,7 @@ export function checkout(state, cart, info, meta) {
   const method = info.method || 'cash';
   if (!['cash', 'transfer'].includes(method)) throw new Error('اختر طريقة السداد');
   if (method === 'transfer' && tendered > values.total) throw new Error('التحويل لا يتجاوز إجمالي الفاتورة');
-  const sequence = Math.max(1000, Number(next.invoiceSequence || 0), ...next.sales.map((s) => Number(String(s.code).match(/^INV-(\d+)$/)?.[1]) || 0)) + 1;
+  const sequence = next.sales.reduce((highest, sale) => Math.max(highest, Number(String(sale.code).match(/^INV-(\d+)$/)?.[1]) || 0), Math.max(1000, Number(next.invoiceSequence || 0))) + 1;
   const record = { id: meta.id, code: `INV-${sequence}`, operationId: info.operationId || meta.id, customerId: info.customerId || '', customerName: selectedCustomer?.name || 'عميل نقدي', items, ...values, tendered, paid: Math.min(tendered, values.total), change: round(Math.max(0, tendered - values.total)), method, currency, createdAt: meta.createdAt, note: String(info.note || '').trim() };
   next.invoiceSequence = sequence;
   for (const line of items) {
@@ -114,7 +114,7 @@ export function returnSale(state, saleId, quantities, reason, meta) {
     item.stock = round(item.stock + line.qty, 3);
     movement(next, item, line.qty, 'مرتجع بيع', record.code, meta);
   }
-  next.returns ||= [];
+  next.returns = next.returns || [];
   next.returns.unshift(record);
   next.logs.unshift({ id: meta.id, action: 'مرتجع بيع', detail: `${sale.code}: ${record.reason}`, createdAt: meta.createdAt });
   return { state: next, record };
