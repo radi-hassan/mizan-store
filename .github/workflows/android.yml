@@ -20,11 +20,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android packages
-        run: sdkmanager "platforms;android-30" "build-tools;34.0.0"
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-30" "build-tools;34.0.0"
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
