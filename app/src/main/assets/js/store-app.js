@@ -1,5 +1,6 @@
 /* مِيزان — واجهة المتجر المحلية. تحفظ البيانات داخل المتصفح وتعمل دون اتصال. */
 import { icon } from './icons.js';
+import { installSelectPicker } from './select-picker.js';
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 function toast(message, type = '') {
@@ -29,14 +30,32 @@ const seed = {
 
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function loadState() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (saved) return { ...clone(seed), ...saved, settings: { ...seed.settings, ...(saved.settings || {}) } };
-  } catch { /* بيانات تالفة: نبدأ بنسخة سليمة */ }
+  const sources = [() => window.AndroidBridge?.loadStore?.(), () => localStorage.getItem(STORAGE_KEY)];
+  const candidates = [];
+  for (const read of sources) {
+    try {
+      const saved = JSON.parse(read() || 'null');
+      if (saved && Array.isArray(saved.products)) {
+        const state = { ...clone(seed), ...saved, settings: { ...seed.settings, ...(saved.settings || {}) } };
+        for (const key of Object.keys(seed).filter((key) => Array.isArray(seed[key]))) {
+          if (!Array.isArray(state[key])) state[key] = [];
+        }
+        state.products = state.products.map((item) => ({ ...item, id: item.id || id('product'), name: String(item.name || 'منتج بدون اسم'), barcode: String(item.barcode || '').trim(), unit: item.unit || 'قطعة', currency: item.currency || state.settings.currency, stock: Number(item.stock || 0), minStock: Number(item.minStock || 0), cost: Number(item.cost || 0), price: Number(item.price || 0), active: item.active !== false }));
+        const records = ['products', 'customers', 'suppliers', 'sales', 'purchases', 'payments', 'expenses'].reduce((count, key) => count + state[key].length, 0);
+        candidates.push({ state, records, savedAt: Number(saved.savedAt || 0) });
+      }
+    } catch { /* نجرب نسخة التخزين الأخرى قبل بدء متجر جديد */ }
+  }
+  if (candidates.length) return candidates.reduce((best, candidate) => candidate.savedAt > best.savedAt || (candidate.savedAt === best.savedAt && candidate.records > best.records) ? candidate : best).state;
   return clone(seed);
 }
 function save() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  data.savedAt = Date.now();
+  const snapshot = JSON.stringify(data);
+  let persisted = false;
+  try { localStorage.setItem(STORAGE_KEY, snapshot); persisted = true; } catch { /* نحاول تخزين Android */ }
+  try { if (window.AndroidBridge?.saveStore) persisted = window.AndroidBridge.saveStore(snapshot) !== false || persisted; } catch { /* تبقى نسخة المتصفح */ }
+  if (!persisted) throw new Error('تعذر حفظ البيانات. صدّر نسخة احتياطية وتحقق من مساحة الجهاز.');
 }
 function notify(message, type = 'ok') {
   toast(message, type);
@@ -48,7 +67,7 @@ function beep(frequency = 660) {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const oscillator = ctx.createOscillator(); const gain = ctx.createGain();
     oscillator.frequency.value = frequency; oscillator.type = 'sine'; gain.gain.value = .04;
-    oscillator.connect(gain); gain.connect(ctx.destination); oscillator.start(); oscillator.stop(ctx.currentTime + .09);
+    oscillator.connect(gain); gain.connect(ctx.destination); oscillator.onended = () => ctx.close(); oscillator.start(); oscillator.stop(ctx.currentTime + .09);
   } catch { /* الصوت اختياري */ }
 }
 function totalByCurrency(items, field = 'total') {
@@ -76,6 +95,19 @@ let search = '';
 let locked = false;
 let cameraStream = null;
 let cameraReturn = null;
+let saleCart = [];
+let pendingSaleScan = false;
+let saleDraft = {};
+let productDraft = {};
+let currencyFilter = 'all';
+
+function applyTheme() {
+  const dark = data.settings.theme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+  document.querySelector('.mizan-app')?.classList.toggle('dark', dark);
+  window.AndroidBridge?.setDarkMode?.(dark);
+}
 
 function navItem(key, label, ic) { return `<button class="m-nav-item ${view === key ? 'active' : ''}" data-action="navigate" data-view="${key}">${icon(ic)}<span>${label}</span></button>`; }
 function layout(content) {
@@ -94,10 +126,10 @@ function stat(ic, label, value, meta, tone = 'teal') { return `<div class="m-sta
 function currencyPills(items, field = 'total') { return totalByCurrency(items, field).filter((x) => x.total !== 0).map((x) => `<span class="m-money-pill">${money(x.total, x.currency)}</span>`).join('') || '<span class="muted">لا توجد مبالغ</span>'; }
 
 function dashboard() {
-  const sales = data.sales; const purchases = data.purchases; const low = data.products.filter((p) => p.stock <= p.minStock);
+  const sales = data.sales.filter((sale) => new Date(sale.createdAt).toDateString() === new Date().toDateString()); const low = data.products.filter((p) => p.stock <= p.minStock);
   const customerDue = data.customers.map((c) => ({ currency: c.currency, total: Math.max(0, balanceForCustomer(c.id, c.currency)) }));
   const supplierDue = data.suppliers.map((s) => ({ currency: s.currency, total: Math.max(0, balanceForSupplier(s.id, s.currency)) }));
-  const recent = [...sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+  const recent = [...data.sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
   return `${header('نظرة عامة', `مرحباً ${esc((data.settings.owner || 'بك').split(' ')[0])}، هذه ملخص حركة متجرك اليوم.`, `<button class="m-btn primary" data-action="open-sale">${icon('plus')} بيع جديد</button>`)}
     <div class="m-welcome"><div><span class="m-eyebrow">ملخص اليوم</span><h2>كل حساباتك في مكان واحد</h2><p>تابع المخزون، المبيعات، والديون بسرعة ووضوح.</p></div><div class="m-welcome-art"><span>ر.ي</span><span>ر.س</span><div></div></div></div>
     <div class="m-stats">${stat('cart', 'مبيعات اليوم', currencyPills(sales), `${sales.length} فاتورة مسجلة`, 'teal')}${stat('users', 'ديون العملاء', currencyPills(customerDue), `${data.customers.length} ملفات عملاء`, 'orange')}${stat('layers', 'للموردين', currencyPills(supplierDue), `${data.suppliers.length} موردين`, 'purple')}${stat('box', 'المنتجات', data.products.length.toLocaleString('ar-EG-u-nu-latn'), `${low.length} تحتاج إعادة تعبئة`, 'blue')}</div>
@@ -106,7 +138,7 @@ function dashboard() {
 }
 function empty(ic, title, text) { return `<div class="m-empty">${icon(ic)}<b>${esc(title)}</b><span>${esc(text)}</span></div>`; }
 function productsView() {
-  const q = search.toLowerCase(); const list = data.products.filter((p) => `${p.name} ${p.barcode} ${p.category}`.toLowerCase().includes(q));
+  const q = search.toLowerCase(); const list = data.products.filter((p) => `${p.name} ${p.barcode} ${p.category}`.toLowerCase().includes(q) && (currencyFilter === 'all' || p.currency === currencyFilter));
   return `${header('المنتجات والمخزون', 'أدر منتجاتك، أسعار الشراء والبيع، والكميات المتوفرة.', `<button class="m-btn secondary" data-action="open-camera">${icon('scan')} مسح باركود</button><button class="m-btn primary" data-action="open-product">${icon('plus')} إضافة منتج</button>`)}<div class="m-toolbar"><div class="m-inline-search">${icon('search')}<input data-local-search placeholder="ابحث في المنتجات..." value="${esc(search)}"></div><select data-filter-currency><option value="all">كل العملات</option><option value="YER">الريال اليمني</option><option value="SAR">الريال السعودي</option></select><span class="m-toolbar-count">${list.length} منتج</span></div><section class="m-card"><div class="m-table-wrap"><table class="m-table"><thead><tr><th>المنتج</th><th>الباركود</th><th>الوحدة</th><th>المخزون</th><th>التكلفة</th><th>سعر البيع</th><th>إجراء</th></tr></thead><tbody>${list.map((p) => `<tr><td><div class="m-item"><span class="m-product-img">${icon('box')}</span><span><b>${esc(p.name)}</b><small>${esc(p.category || 'بدون تصنيف')}</small></span></div></td><td><code>${esc(p.barcode || 'بدون كود')}</code></td><td>${esc(p.unit)}</td><td><span class="m-stock ${p.stock <= p.minStock ? 'low' : ''}">${p.stock} <small>${esc(p.unit)}</small></span></td><td>${money(p.cost, p.currency)}</td><td><b>${money(p.price, p.currency)}</b></td><td><div class="m-row-actions"><button class="m-icon-btn small" data-action="edit-product" data-id="${p.id}">${icon('edit')}</button><button class="m-icon-btn small" data-action="open-purchase" data-product="${p.id}" title="إضافة مخزون">${icon('plus')}</button></div></td></tr>`).join('') || `<tr><td colspan="7">${empty('box', 'لا توجد منتجات', 'أضف أول منتج إلى مخزونك.')}</td></tr>`}</tbody></table></div></section>`;
 }
 function accountBalancePill(type, account) { const amount = type === 'customer' ? balanceForCustomer(account.id, account.currency) : balanceForSupplier(account.id, account.currency); return `<span class="m-balance ${amount > 0 ? 'due' : 'clear'}">${amount > 0 ? money(amount, account.currency) : 'الحساب مسدد'}</span>`; }
@@ -153,7 +185,63 @@ function modal(title, body, cls = '') { return `<div class="m-modal-back" data-a
 function productForm(item = {}) { return modal(item.id ? 'تعديل المنتج' : 'إضافة منتج جديد', `<form id="product-form" data-id="${item.id || ''}" class="m-form-grid"><label>اسم المنتج<input name="name" required value="${esc(item.name || '')}" placeholder="مثال: مياه صفا"></label><label>الباركود<div class="m-input-action"><input name="barcode" value="${esc(item.barcode || '')}" placeholder="امسح أو اكتب الكود"><button type="button" data-action="open-camera">${icon('scan')}</button></div></label><label>التصنيف<input name="category" value="${esc(item.category || '')}" placeholder="مواد غذائية"></label><label>الوحدة<select name="unit"><option ${item.unit === 'قطعة' ? 'selected' : ''}>قطعة</option><option ${item.unit === 'كرتون' ? 'selected' : ''}>كرتون</option><option ${item.unit === 'كيلو' ? 'selected' : ''}>كيلو</option><option ${item.unit === 'لتر' ? 'selected' : ''}>لتر</option></select></label><label>سعر الشراء<input name="cost" type="number" min="0" step="any" required value="${item.cost || ''}"></label><label>سعر البيع<input name="price" type="number" min="0" step="any" required value="${item.price || ''}"></label><label>العملة<select name="currency">${currencyOptions(item.currency || data.settings.currency)}</select></label><label>الكمية الحالية<input name="stock" type="number" min="0" step="any" required value="${item.stock ?? 0}"></label><label>حد التنبيه<input name="minStock" type="number" min="0" value="${item.minStock ?? 5}"></label><label class="full">المورد الافتراضي<select name="supplierId"><option value="">بدون مورد</option>${data.suppliers.map((s) => `<option value="${s.id}" ${item.supplierId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('check')} حفظ المنتج</button></div></form>`, 'wide'); }
 function customerForm(item = {}) { return modal(item.id ? 'تعديل ملف العميل' : 'إضافة عميل جديد', `<form id="customer-form" data-id="${item.id || ''}" class="m-form-grid"><label>اسم الشخص<input name="name" required value="${esc(item.name || '')}" placeholder="الاسم الكامل"></label><label>رقم الهاتف<input name="phone" value="${esc(item.phone || '')}" placeholder="777 000 000"></label><label>عملة الحساب<select name="currency">${currencyOptions(item.currency || data.settings.currency)}</select></label><label class="full">ملاحظات<textarea name="note" placeholder="ملاحظات السداد أو التعامل">${esc(item.note || '')}</textarea></label><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('check')} حفظ الملف</button></div></form>`); }
 function supplierForm(item = {}) { return modal(item.id ? 'تعديل ملف المورد' : 'إضافة مورد أو محل', `<form id="supplier-form" data-id="${item.id || ''}" class="m-form-grid"><label>اسم المحل أو المورد<input name="name" required value="${esc(item.name || '')}" placeholder="مثال: محلات الجملة"></label><label>رقم الهاتف<input name="phone" value="${esc(item.phone || '')}"></label><label>عملة الحساب<select name="currency">${currencyOptions(item.currency || data.settings.currency)}</select></label><label class="full">ملاحظات<textarea name="note" placeholder="موعد السداد أو بيانات مهمة">${esc(item.note || '')}</textarea></label><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('check')} حفظ المورد</button></div></form>`); }
-function saleForm() { return modal('بيع جديد', `<form id="sale-form" class="m-form-grid"><label>المنتج<select name="productId" required>${selectOptions(data.products.filter((p) => p.active), 'اختر المنتج')}</select></label><label>الكمية<input name="qty" type="number" min="1" value="1" required></label><label>العميل<select name="customerId"><option value="">عميل نقدي</option>${selectOptions(data.customers, 'اختر العميل')}</select></label><label>المبلغ المدفوع<input name="paid" type="number" min="0" step="any" value="0"></label><label class="full">ملاحظة<textarea name="note" placeholder="ملاحظة الفاتورة"></textarea></label><div class="m-form-hint full">يمكن اختيار عميل لاحتساب المتبقي داخل ملفه. السعر يؤخذ من المنتج ويمكن تعديله من صفحة المنتجات.</div><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('cart')} حفظ البيع</button></div></form>`); }
+function saleCartRows() {
+  if (!saleCart.length) return '<div class="m-cart-empty">امسح باركود المنتج أو اختره لإضافته إلى الفاتورة.</div>';
+  return `<div class="m-cart-list">${saleCart.map((line) => `<div class="m-cart-row"><div class="m-cart-product"><b>${esc(line.name)}</b><small>${money(line.price, line.currency)} · المتوفر ${line.stock} ${esc(line.unit)}</small></div><div class="m-cart-qty"><button type="button" data-cart-action="decrease" data-id="${line.productId}" aria-label="تقليل">−</button><b>${line.qty}</b><button type="button" data-cart-action="increase" data-id="${line.productId}" aria-label="زيادة">+</button></div><strong>${money(line.qty * line.price, line.currency)}</strong><button type="button" class="m-cart-remove" data-cart-action="remove" data-id="${line.productId}" aria-label="حذف">×</button></div>`).join('')}</div>`;
+}
+function saleTotals() {
+  if (!saleCart.length) return '';
+  const total = saleCart.reduce((sum, line) => sum + line.qty * line.price, 0);
+  return `<div class="m-cart-total"><span>إجمالي الفاتورة</span><b>${money(total, saleCart[0].currency)}</b></div>`;
+}
+function refreshSaleCart() {
+  const host = document.getElementById('sale-cart-lines');
+  if (!host) return;
+  host.innerHTML = saleCartRows();
+  const totals = document.getElementById('sale-cart-total');
+  if (totals) totals.innerHTML = saleTotals();
+  const form = document.getElementById('sale-form');
+  form.querySelector('[type="submit"]').disabled = !saleCart.length;
+  form.querySelector('[data-sale-currency]').value = currencyName[saleCart[0]?.currency || data.settings.currency];
+  form.querySelector('.m-sale-cart-head span').textContent = `${saleCart.reduce((sum, line) => sum + line.qty, 0)} قطعة · ${saleCart.length} أصناف`;
+  const paid = form.elements.paid;
+  if (!form.elements.customerId.value && paid.dataset.manual !== 'true') paid.value = saleCart.reduce((sum, line) => sum + line.qty * line.price, 0);
+}
+function addSaleProduct(item, quantity = 1) {
+  if (!item || item.active === false) { notify('اختر منتجاً محفوظاً ومتاحاً للبيع', 'warn'); return false; }
+  const qty = Number(quantity);
+  if (!Number.isFinite(qty) || qty <= 0) { notify('أدخل كمية أكبر من صفر', 'warn'); return false; }
+  const line = saleCart.find((entry) => entry.productId === item.id);
+  const nextQty = (line?.qty || 0) + qty;
+  if (nextQty > Number(item.stock || 0)) {
+    notify(`المتوفر من ${item.name} هو ${item.stock} فقط`, 'warn');
+    return false;
+  }
+  if (saleCart.length && saleCart[0].currency !== item.currency) {
+    notify('لا يمكن جمع عملتين في فاتورة واحدة. أنشئ فاتورة منفصلة للعملة الأخرى.', 'warn');
+    return false;
+  }
+  if (line) line.qty = nextQty;
+  else saleCart.push({ productId: item.id, name: item.name, price: Number(item.price), qty, currency: item.currency, unit: item.unit, stock: Number(item.stock) });
+  refreshSaleCart();
+  notify(`أضيف ${item.name} إلى السلة`, 'ok');
+  return true;
+}
+function saleForm() {
+  const products = data.products.filter((p) => p.active);
+  const body = `<form id="sale-form" class="m-form-grid">
+    ${products.length ? `<div class="m-sale-add full"><label>إضافة منتج محفوظ<select name="productId">${selectOptions(products, 'اختر من بضائع المتجر')}</select></label><label>الكمية<input name="qty" type="number" min="1" value="1"></label><button type="button" class="m-btn secondary" data-action="add-sale-item">${icon('plus')} أضف للسلة</button><button type="button" class="m-btn scan-sale" data-action="open-camera">${icon('scan')} امسح باركود</button></div>` : `<div class="m-no-products full"><b>ما زالت قائمة البضائع فارغة</b><span>أضف اسم المنتج وباركوده مرة واحدة، وبعدها امسح باركوده في كل عملية بيع ليظهر تلقائياً في السلة.</span><button type="button" class="m-btn primary" data-action="create-first-product">${icon('plus')} إضافة أول منتج</button></div>`}
+    <section class="m-sale-cart full"><div class="m-sale-cart-head"><b>سلة الفاتورة</b><span>${saleCart.length} منتجات</span></div><div id="sale-cart-lines">${saleCartRows()}</div><div id="sale-cart-total">${saleTotals()}</div></section>
+    <label class="full">العميل<select name="customerId"><option value="">بيع نقدي — بدون ملف عميل</option>${data.customers.map((c) => `<option value="${c.id}">${esc(c.name)} · ${currencyName[c.currency]}</option>`).join('')}</select></label>
+    <label>المبلغ المدفوع<input name="paid" type="number" min="0" step="any" value="0"></label>
+    <label>عملة الفاتورة<input data-sale-currency value="${currencyName[saleCart[0]?.currency || data.settings.currency]}" readonly></label>
+    <label class="full">إدخال الباركود يدوياً<div class="m-input-action"><input name="saleBarcode" inputmode="numeric" placeholder="رقم الباركود ثم اضغط إضافة"><button type="button" data-action="add-sale-barcode" aria-label="إضافة الباركود">${icon('plus')}</button></div></label>
+    <label class="full">ملاحظة<textarea name="note" placeholder="ملاحظة الفاتورة"></textarea></label>
+    <div class="m-form-hint full">امسح عدة منتجات بالتتابع؛ كل منتج محفوظ يضاف تلقائياً، وتكرار المسح يزيد كميته في السلة.</div>
+    <div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit" ${saleCart.length ? '' : 'disabled'}>${icon('cart')} حفظ البيع</button></div>
+  </form>`;
+  return modal('بيع جديد', body, 'wide');
+}
 function purchaseForm(productId = '', supplierId = '') { return modal('فاتورة شراء وإضافة مخزون', `<form id="purchase-form" class="m-form-grid"><label>المورد<select name="supplierId" required>${selectOptions(data.suppliers, 'اختر المورد', supplierId)}</select></label><label>المنتج<select name="productId" required>${selectOptions(data.products, 'اختر المنتج', productId)}</select></label><label>الكمية الجديدة<input name="qty" type="number" min="1" value="1" required></label><label>سعر شراء الوحدة<input name="price" type="number" min="0" step="any" required></label><label>المدفوع الآن<input name="paid" type="number" min="0" step="any" value="0"></label><label>رقم الفاتورة<input name="code" placeholder="اختياري"></label><label class="full">ملاحظة أو موعد السداد<textarea name="note"></textarea></label><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('layers')} حفظ الفاتورة وتحديث المخزون</button></div></form>`); }
 function paymentForm(type, accountId) { const account = type === 'customer' ? customer(accountId) : supplier(accountId); return modal(type === 'customer' ? 'تسجيل تسديد من عميل' : 'تسجيل دفعة للمورد', `<form id="payment-form" data-type="${type}" data-account="${accountId}" class="m-form-grid"><div class="m-payment-person full"><span class="m-avatar">${esc(account?.name?.slice(0, 1) || '?')}</span><div><b>${esc(account?.name || '')}</b><small>${currencyName[account?.currency]}</small></div></div><label>المبلغ<input name="amount" type="number" min="0.01" step="any" required autofocus></label><label>العملة<select name="currency">${currencyOptions(account?.currency || data.settings.currency)}</select></label><label class="full">ملاحظة<textarea name="note" placeholder="طريقة الدفع أو ملاحظة"></textarea></label><div class="m-modal-actions full"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">${icon('check')} حفظ الدفعة</button></div></form>`); }
 function pinForm() { return modal('حماية التطبيق', `<form id="pin-form"><p class="m-modal-note">أضف رمزاً احتياطياً من 4 إلى 8 أرقام. تستخدمه عند قفل التطبيق إذا تعذر استخدام بصمة الهاتف.</p><label class="full">الرمز السري<input name="pin" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" required placeholder="••••••"></label><div class="m-modal-actions"><button type="button" class="m-btn ghost" data-action="close-modal">إلغاء</button><button class="m-btn primary" type="submit">تفعيل الحماية</button></div></form>`); }
@@ -162,24 +250,125 @@ function bindModal() {
   const host = document.getElementById('m-modal-root');
   host.querySelectorAll('[data-action="close-modal"]').forEach((el) => el.addEventListener('click', (e) => { if (el.matches('.m-modal-back') && e.target !== el) return; closeModal(); }));
   host.querySelectorAll('[data-action="open-camera"]').forEach((el) => el.addEventListener('click', openCamera));
+  host.querySelector('[data-action="add-sale-item"]')?.addEventListener('click', () => {
+    const form = host.querySelector('#sale-form');
+    const item = product(form?.elements.productId.value);
+    if (addSaleProduct(item, form?.elements.qty.value)) form.elements.qty.value = '1';
+  });
+  host.querySelector('[data-action="create-first-product"]')?.addEventListener('click', () => {
+    rememberSale();
+    pendingSaleScan = true;
+    openModal(productForm());
+  });
+  host.onclick = (event) => {
+    const button = event.target.closest('[data-cart-action]');
+    if (!button) return;
+    const lineIndex = saleCart.findIndex((entry) => entry.productId === button.dataset.id);
+    if (lineIndex < 0) return;
+    if (button.dataset.cartAction === 'remove' || (button.dataset.cartAction === 'decrease' && saleCart[lineIndex].qty === 1)) saleCart.splice(lineIndex, 1);
+    else if (button.dataset.cartAction === 'increase') {
+      const item = product(button.dataset.id);
+      if (item && saleCart[lineIndex].qty < item.stock) saleCart[lineIndex].qty++;
+      else return notify(`المتوفر من ${saleCart[lineIndex].name} هو ${item?.stock || 0} فقط`, 'warn');
+    } else if (button.dataset.cartAction === 'decrease') saleCart[lineIndex].qty--;
+    refreshSaleCart();
+  };
+  host.querySelector('[data-action="add-sale-barcode"]')?.addEventListener('click', () => {
+    rememberSale();
+    cameraReturn = { kind: 'sale' };
+    handleBarcode(host.querySelector('[name="saleBarcode"]').value);
+  });
+  host.querySelector('[name="saleBarcode"]')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); host.querySelector('[data-action="add-sale-barcode"]').click(); }
+  });
+  host.querySelector('[name="paid"]')?.addEventListener('input', (event) => { event.target.dataset.manual = 'true'; });
+  host.querySelector('#sale-form [name="customerId"]')?.addEventListener('change', () => {
+    const form = host.querySelector('#sale-form');
+    delete form.elements.paid.dataset.manual;
+    if (form.elements.customerId.value) form.elements.paid.value = '0';
+    refreshSaleCart();
+  });
   host.querySelectorAll('form').forEach((form) => form.addEventListener('submit', handleSubmit));
 }
 function openModal(html) { document.getElementById('m-modal-root').innerHTML = html; bindModal(); }
-function closeModal() { document.getElementById('m-modal-root').innerHTML = ''; if (cameraStream) { cameraStream.getTracks().forEach((t) => t.stop()); cameraStream = null; } }
+function stopCamera() {
+  window.AndroidBridge?.stopScanner?.();
+  document.getElementById('m-scanner-root')?.remove();
+  if (cameraStream) { cameraStream.getTracks().forEach((t) => t.stop()); cameraStream = null; }
+}
+function rememberSale() {
+  const form = document.getElementById('sale-form');
+  if (form) saleDraft = { ...Object.fromEntries(new FormData(form)), paidManual: form.elements.paid.dataset.manual === 'true' };
+}
+function resumeSale() {
+  openModal(saleForm());
+  const form = document.getElementById('sale-form');
+  for (const [key, value] of Object.entries(saleDraft)) if (form.elements[key]) form.elements[key].value = value;
+  if (saleDraft.paidManual) form.elements.paid.dataset.manual = 'true';
+  refreshSaleCart();
+}
+function closeModal() {
+  stopCamera();
+  document.getElementById('m-modal-root').innerHTML = '';
+  if (pendingSaleScan) { pendingSaleScan = false; resumeSale(); }
+}
 async function openCamera(event) {
   const sourceForm = event?.currentTarget?.closest('form');
-  cameraReturn = sourceForm ? { id: sourceForm.dataset.id || '' } : null;
-  openModal(modal('مسح باركود المنتج', `<div class="m-camera"><video id="camera-video" autoplay playsinline></video><div class="m-camera-line"></div></div><p class="m-camera-help">وجّه الكاميرا إلى الباركود، أو أدخل الرقم يدوياً إذا لم يتعرف عليه الهاتف.</p><div class="m-modal-actions"><button class="m-btn ghost" data-action="close-modal" type="button">إغلاق</button></div>`));
+  cameraReturn = { kind: sourceForm?.id === 'product-form' ? 'product' : sourceForm?.id === 'sale-form' ? 'sale' : 'lookup', id: sourceForm?.dataset.id || '' };
+  if (sourceForm?.id === 'product-form') productDraft = Object.fromEntries(new FormData(sourceForm));
+  if (sourceForm?.id === 'sale-form') rememberSale();
+  if (window.AndroidBridge?.scanBarcode) {
+    window.AndroidBridge.scanBarcode();
+    return;
+  }
+  const scannerRoot = document.createElement('div'); scannerRoot.id = 'm-scanner-root';
+  scannerRoot.innerHTML = modal('مسح باركود المنتج', '<div class="m-camera"><video id="camera-video" autoplay playsinline></video><div class="m-camera-line"></div></div><p class="m-camera-help">وجّه الكاميرا إلى الباركود. أبعد المنتج قبل مسحه مرة أخرى لزيادة الكمية.</p><button class="m-btn primary" type="button" data-stop-camera>العودة إلى الفاتورة</button>');
+  document.body.append(scannerRoot);
+  scannerRoot.querySelectorAll('[data-action="close-modal"], [data-stop-camera]').forEach((button) => button.addEventListener('click', (event) => { if (!button.classList.contains('m-modal-back') || event.target === button) stopCamera(); }));
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('الكاميرا غير مدعومة في هذا المتصفح');
     cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } } });
     const video = document.getElementById('camera-video'); if (video) video.srcObject = cameraStream;
     if ('BarcodeDetector' in window) {
       const detector = new BarcodeDetector();
-      const scan = async () => { if (!cameraStream || !document.getElementById('camera-video')) return; try { const codes = await detector.detect(video); if (codes[0]?.rawValue) { beep(); const code = codes[0].rawValue; const item = cameraReturn?.id ? product(cameraReturn.id) : {}; notify(`تمت قراءة الكود ${code}`, 'ok'); closeModal(); openModal(productForm({ ...(item || {}), barcode: code })); } else requestAnimationFrame(scan); } catch { requestAnimationFrame(scan); } };
+      let lastCode = '', lastSeen = 0;
+      const scan = async () => { if (!cameraStream || !document.getElementById('camera-video')) return; try { const codes = await detector.detect(video); const code = codes[0]?.rawValue; if (code) { const time = Date.now(); const accept = code !== lastCode || time - lastSeen > 1500; lastCode = code; lastSeen = time; if (accept) handleBarcode(code); } } catch { /* نحاول الإطار التالي */ } if (cameraStream) requestAnimationFrame(scan); };
       video?.addEventListener('loadeddata', scan, { once: true });
-    }
-  } catch (error) { notify(error.message || 'تعذر فتح الكاميرا', 'err'); }
+    } else throw new Error('قارئ الباركود غير متوفر في هذا الهاتف. أدخل الرقم في حقل الباركود.');
+  } catch (error) { stopCamera(); notify(error.message || 'تعذر فتح الكاميرا', 'err'); }
+}
+function handleBarcode(rawCode) {
+  const code = String(rawCode || '').trim();
+  if (!code) return;
+  const existing = product(data.products.find((item) => item.barcode === code)?.id);
+  if (cameraReturn?.kind === 'product') {
+    stopCamera();
+    const field = document.querySelector('#product-form [name="barcode"]');
+    if (field) field.value = code;
+    else openModal(productForm({ ...productDraft, id: cameraReturn.id, barcode: code }));
+    notify(existing ? `الباركود مسجل للمنتج ${existing.name}` : 'أكمل بيانات المنتج لحفظ هذا الباركود', existing ? 'warn' : 'ok');
+    cameraReturn = null;
+    return;
+  }
+  if (existing && cameraReturn?.kind === 'sale') {
+    const added = addSaleProduct(existing);
+    window.AndroidBridge?.scanFeedback?.(added ? `${existing.name} · الكمية ${saleCart.find((line) => line.productId === existing.id)?.qty} · الإجمالي ${money(saleCart.reduce((sum, line) => sum + line.qty * line.price, 0), saleCart[0]?.currency)}` : `لم يضف ${existing.name}: تحقق من المخزون والعملة`);
+    const input = document.querySelector('[name="saleBarcode"]'); if (input) input.value = '';
+    return;
+  }
+  if (existing) {
+    stopCamera();
+    view = 'products'; search = existing.barcode; currencyFilter = 'all'; render();
+    notify(`تم العثور على ${existing.name}`);
+    cameraReturn = null;
+    return;
+  }
+  stopCamera();
+  pendingSaleScan = cameraReturn?.kind === 'sale';
+  if (pendingSaleScan) rememberSale();
+  openModal(productForm({ barcode: code, currency: data.settings.currency }));
+  notify('هذا الباركود غير محفوظ. أضف بيانات المنتج مرة واحدة.', 'warn');
+  cameraReturn = null;
 }
 function printDocument(title, body) { const old = document.querySelector('.m-print-sheet'); old?.remove(); const sheet = document.createElement('div'); sheet.className = 'm-print-sheet'; sheet.innerHTML = `<div class="print-head"><h1>${esc(data.settings.storeName)}</h1><p>${esc(title)} · ${date(now())}</p></div>${body}<div class="print-foot">تم إنشاء هذا الكشف من تطبيق مِيزان</div>`; document.body.appendChild(sheet); if (window.AndroidBridge?.printDocument) window.AndroidBridge.printDocument(title); else window.print(); setTimeout(() => sheet.remove(), 500); }
 function printCustomer(idValue) { const c = customer(idValue); const rows = data.sales.filter((s) => s.customerId === idValue).map((s) => `<tr><td>${date(s.createdAt)}</td><td>فاتورة ${esc(s.code)}</td><td>${money(s.total, s.currency)}</td><td>${money(s.paid, s.currency)}</td><td>${money(Math.max(0, s.total - s.paid), s.currency)}</td></tr>`).join(''); printDocument(`كشف حساب العميل: ${c.name}`, `<h2>${esc(c.name)}</h2><p>رقم الهاتف: ${esc(c.phone || '—')} · العملة: ${currencyName[c.currency]}</p><table><thead><tr><th>التاريخ</th><th>البيان</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th></tr></thead><tbody>${rows || '<tr><td colspan="5">لا توجد حركة</td></tr>'}</tbody></table><h3>الرصيد الحالي: ${money(Math.max(0, balanceForCustomer(idValue, c.currency)), c.currency)}</h3>`); }
@@ -187,10 +376,10 @@ function printSupplier(idValue) { const s = supplier(idValue); const rows = data
 function printReport() { printDocument('تقرير المتجر', `<h2>ملخص الحركة</h2><p>المبيعات: ${currencyPills(data.sales)} · المشتريات: ${currencyPills(data.purchases)}</p><h3>ديون العملاء</h3><ul>${data.customers.map((c) => `<li>${esc(c.name)}: ${money(Math.max(0, balanceForCustomer(c.id, c.currency)), c.currency)}</li>`).join('')}</ul><h3>ديون الموردين</h3><ul>${data.suppliers.map((s) => `<li>${esc(s.name)}: ${money(Math.max(0, balanceForSupplier(s.id, s.currency)), s.currency)}</li>`).join('')}</ul>`); }
 function backup(download = true) { const snapshot = { version: 1, app: 'mizan', date: now(), data: { ...data, backups: [] } }; const record = { id: id('backup'), date: snapshot.date, count: data.products.length + data.customers.length + data.suppliers.length + data.sales.length + data.purchases.length, snapshot }; data.backups.unshift(record); data.settings.lastBackup = snapshot.date; save(); if (download) { const text = JSON.stringify(snapshot, null, 2); if (window.AndroidBridge?.saveTextFile) window.AndroidBridge.saveTextFile(`mizan-backup-${snapshot.date.slice(0, 10)}.json`, text, 'application/json'); else { const blob = new Blob([text], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `mizan-backup-${snapshot.date.slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(a.href); } } notify('تم إنشاء النسخة الاحتياطية بنجاح', 'ok'); render(); }
 function maybeBackup() { if (!data.settings.lastBackup || Date.now() - new Date(data.settings.lastBackup).getTime() > 86400000) { data.settings.lastBackup = now(); data.backups.unshift({ id: id('backup'), date: data.settings.lastBackup, count: data.products.length + data.customers.length + data.suppliers.length, snapshot: { version: 1, data: { ...data, backups: [] } } }); save(); } }
-function lockScreen() { locked = true; render(); }
+function lockScreen() { if (!data.settings.pin) { openModal(pinForm()); return; } stopCamera(); locked = true; render(); }
 function renderLock() { document.getElementById('app').innerHTML = `<div class="m-lock-screen"><div class="m-lock-card"><span class="m-brand-mark">م</span><h1>${esc(data.settings.storeName)}</h1><p>التطبيق مقفل لحماية بيانات متجرك</p><form id="unlock-form"><input name="pin" inputmode="numeric" type="password" placeholder="أدخل الرمز السري" autofocus required><button class="m-btn primary" type="submit">${icon('lock')} فتح التطبيق</button></form><button class="m-biometric" data-action="biometric">${icon('fingerprint')} فتح ببصمة الهاتف</button><small>بياناتك محفوظة محلياً داخل هذا الجهاز</small></div></div>`; }
 
-function render() { if (locked) { renderLock(); return; } const views = { dashboard, products: productsView, customers: customersView, suppliers: suppliersView, sales: salesView, reports: reportsView, files: filesView, settings: settingsView }; document.getElementById('app').innerHTML = layout((views[view] || dashboard)()); bind(); }
+function render() { applyTheme(); if (locked) { renderLock(); return; } const views = { dashboard, products: productsView, customers: customersView, suppliers: suppliersView, sales: salesView, reports: reportsView, files: filesView, settings: settingsView }; document.getElementById('app').innerHTML = layout((views[view] || dashboard)()); bind(); }
 function bind() {
   const root = document.querySelector('.mizan-app');
   root.querySelectorAll('[data-action="navigate"]').forEach((el) => el.addEventListener('click', () => { view = el.dataset.view; search = ''; selected = { customer: null, supplier: null }; root.classList.remove('menu-open'); render(); }));
@@ -201,7 +390,7 @@ function bind() {
   root.querySelectorAll('[data-action="edit-customer"]').forEach((el) => el.addEventListener('click', () => openModal(customerForm(customer(el.dataset.id)))));
   root.querySelectorAll('[data-action="open-supplier"]').forEach((el) => el.addEventListener('click', () => openModal(supplierForm())));
   root.querySelectorAll('[data-action="edit-supplier"]').forEach((el) => el.addEventListener('click', () => openModal(supplierForm(supplier(el.dataset.id)))));
-  root.querySelectorAll('[data-action="open-sale"]').forEach((el) => el.addEventListener('click', () => openModal(saleForm())));
+  root.querySelectorAll('[data-action="open-sale"]').forEach((el) => el.addEventListener('click', () => { saleCart = []; saleDraft = {}; pendingSaleScan = false; openModal(saleForm()); }));
   root.querySelectorAll('[data-action="open-purchase"]').forEach((el) => el.addEventListener('click', () => openModal(purchaseForm(el.dataset.product || '', el.dataset.supplier || ''))));
   root.querySelectorAll('[data-action="open-payment"]').forEach((el) => el.addEventListener('click', () => openModal(paymentForm(el.dataset.type, el.dataset.id))));
   root.querySelectorAll('[data-action="open-camera"]').forEach((el) => el.addEventListener('click', openCamera));
@@ -213,6 +402,9 @@ function bind() {
   root.querySelectorAll('[data-action="backup"]').forEach((el) => el.addEventListener('click', () => backup(true)));
   root.querySelectorAll('[data-action="restore-backup"]').forEach((el) => el.addEventListener('click', () => root.querySelector('#restore-file')?.click()));
   root.querySelector('#restore-file')?.addEventListener('change', restoreFile);
+  const filter = root.querySelector('[data-filter-currency]');
+  if (filter) { filter.value = currencyFilter; filter.addEventListener('change', () => { currencyFilter = filter.value; render(); }); }
+  root.querySelector('#setting-dark')?.addEventListener('change', (event) => { data.settings.theme = event.target.checked ? 'dark' : 'light'; save(); applyTheme(); });
   root.querySelectorAll('[data-action="set-pin"]').forEach((el) => el.addEventListener('click', () => openModal(pinForm())));
   root.querySelectorAll('[data-action="lock-now"]').forEach((el) => el.addEventListener('click', lockScreen));
   root.querySelectorAll('[data-action="biometric"]').forEach((el) => el.addEventListener('click', biometric));
@@ -245,22 +437,98 @@ function bind() {
 }
 async function handleSubmit(e) {
   e.preventDefault(); const form = e.currentTarget; const fd = new FormData(form);
-  if (form.id === 'product-form') { const item = data.products.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('product'), name: String(fd.get('name')).trim(), barcode: String(fd.get('barcode') || '').trim(), category: String(fd.get('category') || '').trim(), unit: fd.get('unit'), cost: Number(fd.get('cost')), price: Number(fd.get('price')), currency: fd.get('currency'), stock: Number(fd.get('stock')), minStock: Number(fd.get('minStock') || 0), supplierId: fd.get('supplierId') || '', active: true, createdAt: item?.createdAt || now() }; if (!record.name) return; if (item) Object.assign(item, record); else data.products.unshift(record); log(item ? 'تعديل منتج' : 'إضافة منتج', record.name); save(); closeModal(); notify(item ? 'تم تحديث المنتج' : 'تمت إضافة المنتج'); render(); }
+  if (form.id === 'purchase-form') {
+    const p = product(fd.get('productId')); const s = supplier(fd.get('supplierId'));
+    if (p && s && p.currency !== s.currency) return notify('اختر مورداً بنفس عملة المنتج حتى لا يتغير سعره إلى عملة أخرى', 'warn');
+    const qty = Number(fd.get('qty')); const price = Number(fd.get('price')); const paid = Number(fd.get('paid'));
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price < 0 || !Number.isFinite(paid) || paid < 0) return notify('تحقق من الكمية والأسعار والمبلغ المدفوع', 'warn');
+  }
+  if (form.id === 'payment-form') {
+    const amount = Number(fd.get('amount'));
+    if (!Number.isFinite(amount) || amount <= 0) return notify('أدخل مبلغاً أكبر من صفر', 'warn');
+    const account = form.dataset.type === 'customer' ? customer(form.dataset.account) : supplier(form.dataset.account);
+    if (!account || account.currency !== fd.get('currency')) return notify('اختر نفس عملة الحساب لتسجيل التسديد', 'warn');
+  }
+  const previous = clone(data);
+  try {
+   if (form.id === 'product-form') {
+    const item = data.products.find((x) => x.id === form.dataset.id);
+    const barcode = String(fd.get('barcode') || '').trim();
+    const duplicate = barcode && data.products.some((x) => x.barcode === barcode && x.id !== item?.id);
+    if (duplicate) return notify('هذا الباركود محفوظ لمنتج آخر. ابحث عنه وأضفه مباشرة إلى السلة.', 'warn');
+    const record = { id: item?.id || id('product'), name: String(fd.get('name')).trim(), barcode, category: String(fd.get('category') || '').trim(), unit: fd.get('unit'), cost: Number(fd.get('cost')), price: Number(fd.get('price')), currency: fd.get('currency'), stock: Number(fd.get('stock')), minStock: Number(fd.get('minStock') || 0), supplierId: fd.get('supplierId') || '', active: true, createdAt: item?.createdAt || now() };
+    if (!record.name) return;
+    if (![record.cost, record.price, record.stock, record.minStock].every((value) => Number.isFinite(value) && value >= 0)) return notify('الأسعار والكميات يجب أن تكون أرقاماً صحيحة غير سالبة', 'warn');
+    if (item) Object.assign(item, record); else data.products.unshift(record);
+    log(item ? 'تعديل منتج' : 'إضافة منتج', record.name); save();
+    const returnToSale = pendingSaleScan;
+    pendingSaleScan = false;
+    closeModal();
+    if (returnToSale) { render(); resumeSale(); addSaleProduct(record); }
+    else { notify(item ? 'تم تحديث المنتج' : 'تمت إضافة المنتج'); render(); }
+   }
   if (form.id === 'customer-form') { const item = data.customers.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('customer'), name: String(fd.get('name')).trim(), phone: String(fd.get('phone') || '').trim(), currency: fd.get('currency'), note: String(fd.get('note') || '').trim(), createdAt: item?.createdAt || now() }; if (item) Object.assign(item, record); else data.customers.unshift(record); log(item ? 'تعديل عميل' : 'إضافة عميل', record.name); save(); closeModal(); notify(item ? 'تم تحديث ملف العميل' : 'تمت إضافة العميل'); render(); }
   if (form.id === 'supplier-form') { const item = data.suppliers.find((x) => x.id === form.dataset.id); const record = { id: item?.id || id('supplier'), name: String(fd.get('name')).trim(), phone: String(fd.get('phone') || '').trim(), currency: fd.get('currency'), note: String(fd.get('note') || '').trim(), createdAt: item?.createdAt || now() }; if (item) Object.assign(item, record); else data.suppliers.unshift(record); log(item ? 'تعديل مورد' : 'إضافة مورد', record.name); save(); closeModal(); notify(item ? 'تم تحديث ملف المورد' : 'تمت إضافة المورد'); render(); }
-  if (form.id === 'sale-form') { const p = product(fd.get('productId')); const qty = Number(fd.get('qty')); if (!p || qty > p.stock) return notify('الكمية المطلوبة أكبر من المخزون المتوفر', 'err'); const total = p.price * qty; const sale = { id: id('sale'), code: `INV-${String(data.sales.length + 1001).padStart(4, '0')}`, customerId: fd.get('customerId') || '', items: [{ productId: p.id, name: p.name, qty, price: p.price, currency: p.currency }], total, paid: Math.min(total, Number(fd.get('paid') || 0)), currency: p.currency, createdAt: now(), note: String(fd.get('note') || '') }; p.stock -= qty; data.sales.unshift(sale); log('تسجيل بيع', sale.code); save(); closeModal(); notify(`تم حفظ الفاتورة ${sale.code}`); render(); }
+   if (form.id === 'sale-form') {
+    if (!saleCart.length) return notify('أضف منتجاً واحداً على الأقل إلى السلة', 'warn');
+    const lines = saleCart.map((line) => ({ ...line, item: product(line.productId) }));
+    const unavailable = lines.find(({ item, qty, price }) => !item || item.active === false || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price < 0 || qty > item.stock);
+    if (unavailable) return notify(`الكمية المطلوبة من ${unavailable.name} أكبر من المخزون`, 'err');
+    const currency = lines[0].currency;
+    if (lines.some((line) => line.currency !== currency)) return notify('الفاتورة الواحدة لا تجمع بين عملتين', 'err');
+    const selectedCustomer = customer(fd.get('customerId'));
+    if (selectedCustomer && selectedCustomer.currency !== currency) return notify('عملة العميل تختلف عن عملة الفاتورة. اختر حساباً بنفس العملة.', 'warn');
+    const total = lines.reduce((sum, line) => sum + line.qty * line.price, 0);
+    const paid = Number(fd.get('paid'));
+    if (!Number.isFinite(paid) || paid < 0) return notify('أدخل مبلغاً مدفوعاً صحيحاً', 'warn');
+    if (!selectedCustomer && paid < total) return notify('اختر عميلاً لتسجيل المبلغ المتبقي كدين، أو أدخل كامل المبلغ للبيع النقدي.', 'warn');
+    const sale = { id: id('sale'), code: `INV-${String(data.sales.length + 1001).padStart(4, '0')}`, customerId: fd.get('customerId') || '', items: lines.map(({ item, productId, name, qty, price, currency: itemCurrency }) => { item.stock -= qty; return { productId, name, qty, price, currency: itemCurrency }; }), total, paid: Math.min(total, paid), currency, createdAt: now(), note: String(fd.get('note') || '') };
+    data.sales.unshift(sale); log('تسجيل بيع', `${sale.code} — ${sale.items.length} أصناف`); save(); closeModal(); saleCart = []; notify(`تم حفظ الفاتورة ${sale.code}`); render();
+   }
   if (form.id === 'purchase-form') { const p = product(fd.get('productId')); const s = supplier(fd.get('supplierId')); const qty = Number(fd.get('qty')); const price = Number(fd.get('price')); if (!p || !s) return notify('اختر المنتج والمورد', 'err'); const oldStock = Number(p.stock || 0); const oldCost = Number(p.cost || 0); const purchase = { id: id('purchase'), code: String(fd.get('code') || `PUR-${String(data.purchases.length + 2001).padStart(4, '0')}`), supplierId: s.id, items: [{ productId: p.id, name: p.name, qty, price, currency: s.currency }], total: qty * price, paid: Math.min(qty * price, Number(fd.get('paid') || 0)), currency: s.currency, createdAt: now(), note: String(fd.get('note') || '') }; p.stock += qty; p.cost = oldStock > 0 && p.currency === s.currency ? ((oldStock * oldCost) + (qty * price)) / (oldStock + qty) : price; p.currency = s.currency; data.purchases.unshift(purchase); log('إضافة فاتورة شراء', `${purchase.code} — تكلفة جديدة ${money(p.cost, p.currency)}`); save(); closeModal(); notify('تم حفظ الفاتورة وتحديث المخزون'); render(); }
   if (form.id === 'payment-form') { const amount = Number(fd.get('amount')); if (!amount) return notify('أدخل مبلغاً صحيحاً', 'err'); data.payments.unshift({ id: id('payment'), type: form.dataset.type, accountId: form.dataset.account, amount, currency: fd.get('currency'), note: String(fd.get('note') || ''), createdAt: now() }); log('تسجيل دفعة', money(amount, fd.get('currency'))); save(); closeModal(); notify('تم تسجيل الدفعة بنجاح'); render(); }
   if (form.id === 'pin-form') { data.settings.pin = String(fd.get('pin')); data.settings.lock = true; save(); closeModal(); notify('تم تفعيل قفل التطبيق'); render(); }
   if (form.id === 'unlock-form') { if (String(fd.get('pin')) !== data.settings.pin) return notify('الرمز غير صحيح', 'err'); locked = false; render(); }
+  } catch (error) { data = previous; notify(error.message || 'تعذر حفظ العملية. حاول مرة أخرى.', 'err'); }
 }
-function restoreFile(e) { const file = e.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => { try { const parsed = JSON.parse(reader.result); if (!parsed.data?.products) throw new Error(); data = { ...data, ...parsed.data, backups: data.backups }; save(); notify('تم استرجاع النسخة الاحتياطية', 'ok'); render(); } catch { notify('الملف ليس نسخة مِيزان صالحة', 'err'); } }; reader.readAsText(file); }
+function restoreFile(e) {
+  const file = e.target.files?.[0]; if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const previous = clone(data);
+    try {
+      const imported = JSON.parse(reader.result).data;
+      if (!imported || !Array.isArray(imported.products)) throw new Error('الملف ليس نسخة مِيزان صالحة');
+      for (const key of Object.keys(seed).filter((key) => Array.isArray(seed[key]))) {
+        if (imported[key] !== undefined && !Array.isArray(imported[key])) throw new Error('الملف ليس نسخة مِيزان صالحة');
+      }
+      if (imported.products.some((p) => !p.id || !p.name || ![p.price, p.cost, p.stock].every((value) => Number.isFinite(Number(value)) && Number(value) >= 0))) throw new Error('توجد بيانات منتجات غير صالحة في هذه النسخة');
+      data = { ...clone(seed), ...imported, settings: { ...seed.settings, ...(imported.settings || {}) }, backups: previous.backups };
+      data.products = data.products.map((p) => ({ ...p, barcode: String(p.barcode || '').trim(), active: p.active !== false, stock: Number(p.stock), price: Number(p.price), cost: Number(p.cost), minStock: Number(p.minStock || 0), currency: p.currency || data.settings.currency }));
+      save(); saleCart = []; saleDraft = {}; notify('تم استرجاع النسخة الاحتياطية', 'ok'); render();
+    } catch (error) { data = previous; notify(error.message || 'الملف ليس نسخة مِيزان صالحة', 'err'); }
+  };
+  reader.onerror = () => notify('تعذر قراءة ملف النسخة الاحتياطية', 'err');
+  reader.readAsText(file);
+}
 async function biometric() { if (window.AndroidBridge?.authenticate) { window.AndroidBridge.authenticate(); return; } if (!window.PublicKeyCredential || !navigator.credentials) return notify('بصمة الهاتف غير متاحة في متصفح الويب الحالي، استخدم الرمز السري.', 'warn'); try { const challenge = crypto.getRandomValues(new Uint8Array(32)); await navigator.credentials.get({ publicKey: { challenge, timeout: 60000, userVerification: 'required', allowCredentials: [] } }); locked = false; notify('تم التحقق من حماية الجهاز', 'ok'); render(); } catch { notify('لم يتم التحقق بالبصمة، يمكنك استخدام الرمز السري.', 'warn'); } }
 
 export function mountStoreApp(root) {
-  maybeBackup(); render();
+  const closePicker = installSelectPicker();
+  locked = !!(data.settings.lock && data.settings.pin);
+  try { maybeBackup(); } catch (error) { toast(error.message, 'err'); }
+  render();
+  window.onMizanBarcode = (code) => { if (!locked && cameraReturn) handleBarcode(code); };
+  window.onMizanBack = () => {
+    if (document.querySelector('.m-picker-back')) { closePicker(); return true; }
+    const modalRoot = document.getElementById('m-modal-root');
+    if (modalRoot?.firstElementChild) { closeModal(); return true; }
+    const app = document.querySelector('.mizan-app');
+    if (app?.classList.contains('menu-open')) { app.classList.remove('menu-open'); return true; }
+    return false;
+  };
   window.onMizanBiometric = (success) => { if (success) { locked = false; notify('تم التحقق ببصمة الهاتف', 'ok'); render(); } else notify('لم يتم التحقق بالبصمة، استخدم الرمز السري.', 'warn'); };
-  document.addEventListener('visibilitychange', () => { if (document.hidden && data.settings.lock && data.settings.pin) locked = true; if (!document.hidden && locked) render(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && data.settings.lock && data.settings.pin) { closePicker(); stopCamera(); locked = true; } if (!document.hidden && locked) render(); });
   document.addEventListener('submit', (event) => {
     if (event.target.id !== 'unlock-form') return;
     event.preventDefault(); const supplied = String(new FormData(event.target).get('pin') || '');

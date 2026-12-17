@@ -122,6 +122,73 @@ body:has(.mizan-app) { background: var(--m-bg); color: var(--m-ink); }
 .mizan-app select option, .m-modal select option { color: #172033 !important; background-color: #fff !important; }
 .dark select, .dark .m-modal select { color-scheme: dark; color: #e4ebf4; background-color: #121c2a; }
 .dark select option, .dark .m-modal select option { color: #e4ebf4 !important; background-color: #182334 !important; }
+html[data-theme="dark"], html[data-theme="dark"] body { color-scheme: dark; background: #111a27; }
+html[data-theme="dark"] { --m-ink: #e4ebf4; --m-bg: #111a27; --m-line: #334359; }
+.m-picker-back { position: fixed; inset: 0; z-index: 600; background: #0f172a99; display: grid; place-items: center; padding: 18px; direction: rtl; }
+.m-picker { background: #fff; color: #172033; border: 1px solid #dbe4ee; border-radius: 16px; padding: 16px; width: min(470px, 100%); max-height: 85vh; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 65px #0004; }
+.m-picker header { display: flex; justify-content: space-between; align-items: center; }
+.m-picker header button { border: 0; border-radius: 8px; color: #334155; background: #edf2f7; width: 38px; height: 38px; font-size: 1.4rem; }
+.m-picker-options { overflow-y: auto; display: grid; gap: 6px; }
+.m-picker-options button { color: #172033; background: #f4f7fa; border: 1px solid #dfe7ef; border-radius: 9px; padding: 12px; min-height: 48px; text-align: start; white-space: normal; }
+.m-picker-options button[aria-pressed="true"] { color: #07665d; background: #e1f5ef; border-color: #72c7b9; font-weight: bold; }
+.m-picker-options button:disabled { opacity: .45; }
+.m-picker :focus-visible { outline: 3px solid #16a394; outline-offset: 2px; }
+html[data-theme="dark"] .m-picker { background: #182334; color: #e4ebf4; border-color: #334359; }
+html[data-theme="dark"] .m-picker-options button, html[data-theme="dark"] .m-picker header button { background: #223248; color: #e4ebf4; border-color: #41536b; }
+html[data-theme="dark"] .m-picker-options button[aria-pressed="true"] { color: #b9fff1; background: #12483f; border-color: #40b6a1; }
+html[data-theme="dark"] input, html[data-theme="dark"] textarea, html[data-theme="dark"] select { color: #e4ebf4; background: #121c2a; border-color: #334359; -webkit-text-fill-color: #e4ebf4; }
+html[data-theme="dark"] .m-store-mini, html[data-theme="dark"] .m-lock-box, html[data-theme="dark"] .m-subscription-card,
+html[data-theme="dark"] .m-profile-head, html[data-theme="dark"] .m-modal-note, html[data-theme="dark"] .m-form-hint,
+html[data-theme="dark"] .m-payment-person, html[data-theme="dark"] .m-btn.ghost,
+html[data-theme="dark"] #global-results, html[data-theme="dark"] #global-results button, html[data-theme="dark"] .m-lock-card { color: #d5e2ef; background: #1d2c40; border-color: #334359; }
+html[data-theme="dark"] .m-lock-screen { background: #111a27; color: #e4ebf4; }
+html[data-theme="dark"] .m-table td { color: #b5c5d8; border-color: #334359; }
+html[data-theme="dark"] .m-profile-head h2 { color: #acf0df; }
+html[data-theme="dark"] input::placeholder, html[data-theme="dark"] textarea::placeholder { color: #95a7bf; -webkit-text-fill-color: #95a7bf; }
+input[type="checkbox"] { accent-color: #0e978a; }
+.m-btn { text-decoration: none; }
+html[data-theme="dark"] .m-modal-back { background: #070d18cc; }
+html[data-theme="dark"] .m-modal { color: #e4ebf4; background: #182334; border: 1px solid #334359; }
+html[data-theme="dark"] .m-modal-head h3, html[data-theme="dark"] .m-modal label,
+html[data-theme="dark"] .m-sale-cart-head, html[data-theme="dark"] .m-cart-row,
+html[data-theme="dark"] .m-cart-row b { color: #e4ebf4; }
+html[data-theme="dark"] .m-cart-row, html[data-theme="dark"] .m-sale-cart { border-color: #334359; }
+#m-scanner-root { position: fixed; inset: 0; z-index: 500; }
+#m-scanner-root .m-modal-back { z-index: 501; }
+#m-scanner-root .m-modal { display: grid; }
+.m-sale-add { display: grid; grid-template-columns: minmax(140px, 1fr) 85px auto auto; align-items: end; gap: 8px; padding: 13px; border: 1px solid #dceeea; background: #f5fbfa; border-radius: 11px; }
+.m-sale-add label { min-width: 0; }
+.m-sale-add .m-btn { min-height: 42px; }
+.m-btn.scan-sale { border: 1px solid #dbe5ed; color: #44556b; background: #fff; border-radius: 9px; padding: 8px 11px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; font: 800 .72rem "Cairo"; }
+.m-btn.scan-sale svg { width: 17px; height: 17px; }
+.m-no-products { display: grid; justify-items: start; gap: 8px; padding: 16px; border-radius: 11px; border: 1px dashed #d7e4e8; background: #f8fbfc; color: #536477; }
+.m-no-products span { color: #8190a1; font-size: .72rem; }
+.m-sale-cart { border: 1px solid #e5ebf0; border-radius: 11px; padding: 12px; }
+.m-sale-cart-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; font-size: .77rem; color: #344256; }
+.m-sale-cart-head span { color: #8290a1; font-size: .67rem; }
+.m-cart-empty { padding: 15px 5px; color: #8d9aab; text-align: center; font-size: .7rem; }
+.m-cart-list { display: grid; }
+.m-cart-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto 30px; gap: 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid #edf0f4; color: #354357; }
+.m-cart-row:last-child { border-bottom: 0; }
+.m-cart-product { min-width: 0; }
+.m-cart-product b, .m-cart-product small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-cart-product b { font-size: .72rem; }
+.m-cart-product small { color: #8996a7; font-size: .61rem; }
+.m-cart-row > strong { font-size: .69rem; white-space: nowrap; }
+.m-cart-qty { display: flex; align-items: center; gap: 7px; }
+.m-cart-qty button, .m-cart-remove { width: 28px; height: 28px; border: 1px solid #dfe7ed; border-radius: 7px; background: #fff; color: #344256; font-size: 1rem; }
+.m-cart-qty b { min-width: 16px; text-align: center; font-size: .72rem; }
+.m-cart-remove { color: #b44343; font-size: 1.15rem; }
+.m-cart-total { display: flex; justify-content: space-between; border-top: 1px solid #e7edf1; padding-top: 10px; margin-top: 4px; color: #788698; font-size: .72rem; }
+.m-cart-total b { color: #0d8e82; font-size: .88rem; }
+.m-modal-actions .m-btn:disabled { opacity: .45; cursor: not-allowed; }
+.m-input-action input[name="saleBarcode"] { direction: ltr; text-align: left; }
+#m-scanner-root .m-modal-body > .m-btn { width: 100%; margin-top: 12px; }
+html[data-theme="dark"] .m-sale-add, html[data-theme="dark"] .m-no-products { background: #121c2a; border-color: #334359; color: #d8e3ef; }
+html[data-theme="dark"] .m-cart-qty button, html[data-theme="dark"] .m-cart-remove,
+html[data-theme="dark"] .m-btn.scan-sale { background: #121c2a; border-color: #334359; color: #e4ebf4; }
+html[data-theme="dark"] .m-cart-total { border-color: #334359; }
+@media (max-width: 650px) { .m-sale-add { grid-template-columns: 1fr 78px; }.m-sale-add .m-btn { width: 100%; }.m-cart-row { grid-template-columns: minmax(0, 1fr) auto 28px; gap: 7px; }.m-cart-row > strong { grid-column: 1; }.m-cart-qty { grid-column: 2; grid-row: 1 / span 2; }.m-cart-remove { grid-column: 3; grid-row: 1 / span 2; } }
 @keyframes m-modal-in { from { opacity: 0; transform: translateY(9px) scale(.99); } to { opacity: 1; transform: none; } }
 @media print { body > *:not(.m-print-sheet), .m-print-sheet ~ * { display: none !important; } .m-print-sheet { display: block !important; direction: rtl; color: #111; padding: 30px; font-family: Arial, sans-serif; } .m-print-sheet .print-head { border-bottom: 2px solid #139888; padding-bottom: 10px; margin-bottom: 20px; }.m-print-sheet table { width: 100%; border-collapse: collapse; margin: 20px 0; }.m-print-sheet th, .m-print-sheet td { text-align: right; border: 1px solid #ddd; padding: 8px; font-size: 12px; }.m-print-sheet th { background: #eff9f7; }.m-print-sheet .print-foot { color: #888; font-size: 11px; margin-top: 25px; } }
 @media (max-width: 1050px) { .m-sidebar { width: 220px; flex-basis: 220px; }.m-stats { grid-template-columns: repeat(2, 1fr); }.m-dashboard-grid, .m-report-grid, .m-file-grid { grid-template-columns: 1fr; } }

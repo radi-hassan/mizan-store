@@ -1,5 +1,9 @@
 name: Build Mizan APK
 
+concurrency:
+  group: mizan-apk-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
   push:
     branches: [master]
@@ -17,6 +21,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Verify store flows
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          for script in app/src/main/assets/js/*.js; do node --check "$script"; done
+
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
@@ -28,6 +44,12 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/16.0/bin:$ANDROID_HOME/platform-tools:$PATH"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-30" "build-tools;34.0.0"
+
+      - name: Keep debug signing key for subsequent updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: mizan-debug-signing-v1
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
@@ -43,8 +65,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --yes 2>/dev/null || true
-          gh release create latest app/build/outputs/apk/debug/app-debug.apk \
-            --title "مِيزان APK" \
-            --notes "نسخة تجريبية قابلة للتثبيت من تطبيق مِيزان لإدارة المتجر." \
-            --prerelease
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest app/build/outputs/apk/debug/app-debug.apk --clobber
+            gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" -X PATCH -f sha="$GITHUB_SHA" -F force=true
+          else
+            gh release create latest app/build/outputs/apk/debug/app-debug.apk \
+              --target "$GITHUB_SHA" --title "مِيزان APK" \
+              --notes-file RELEASE_NOTES.md --prerelease
+          fi
+          gh release edit latest --title "مِيزان 1.1.0" --notes-file RELEASE_NOTES.md
